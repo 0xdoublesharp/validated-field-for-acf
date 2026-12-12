@@ -696,6 +696,19 @@
 .vf-field-error { color: #9d2421 !important; font-weight: 550; line-height: 1.5; }
 .vf-field-error::before { content: "!"; display: inline-grid; place-items: center; width: 14px; height: 14px; margin-right: 6px; border: 1px solid currentColor; border-radius: 50%; font-size: 10px; }
 .vf-field [aria-invalid="true"] { border-color: #b52c28; box-shadow: 0 0 0 1px #b52c28; background: #fffafa; }
+.vf-applied-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 4px 12px;
+  border-inline: 1px solid var(--vf-line);
+  background: #edf4ff;
+  color: #174bb5;
+  font-size: 13px;
+}
+.vf-applied-filters .vf-button { color: inherit; min-height: 44px; }
 .vf-results-empty { border-top: 0; border-radius: 0; padding: 42px 24px; }
 .vf-results-empty h2 { font-size: 19px; margin: 0 0 10px; }
 .vf-results-empty p { margin: 0 auto 18px; max-width: 420px; overflow-wrap: anywhere; }

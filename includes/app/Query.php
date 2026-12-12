@@ -21,6 +21,11 @@ final class Query {
         return self::execute($object, $args, $native_statuses, false);
     }
 
+    /** Keep the workspace on a valid page when rows disappear between requests. */
+    public static function workspace_page(string $object, array $args) {
+        return self::execute($object, $args, null, false, 0, true);
+    }
+
     /** One scan supplies an entire bounded export or snapshot; this is a trusted service API. */
     public static function collect(string $object, array $args, int $limit) {
         if ($limit < 1 || $limit > 2000) { return new \WP_Error('query_collection_limit', 'Invalid collection limit.', ['status'=>400]); }
@@ -37,7 +42,7 @@ final class Query {
         return self::execute($object, $args, null, true);
     }
 
-    private static function execute(string $object, array $args, ?array $native_statuses, bool $validate_only, int $collection_limit = 0) {
+    private static function execute(string $object, array $args, ?array $native_statuses, bool $validate_only, int $collection_limit = 0, bool $clamp_page = false) {
         // Every attempted query is charged, including validation and empty results.
         if (!WorkBudget::consume()) { return WorkBudget::error(); }
         if (!Schema::object($object)) { return self::error('Object is unavailable.',404); }
@@ -145,6 +150,7 @@ final class Query {
         $total=count($items);
         if ($collection_limit && $total > $collection_limit) { return new \WP_Error('query_collection_capacity', 'Narrow the query to the supported collection limit.', ['status'=>413]); }
         $total_pages=(int)ceil($total/$per_page);
+        if ($clamp_page) { $page=min((int)$page, max(1, $total_pages)); }
         $page_items=$collection_limit ? $items : ((int)$page>$total_pages?[]:array_slice($items,((int)$page-1)*(int)$per_page,(int)$per_page));
         $result=['items'=>$page_items,'total'=>$total,'page'=>(int)$page,'per_page'=>(int)$per_page,'total_pages'=>$total_pages];
         if (array_key_exists('metrics',$args)) { $result['metrics']=$aggregates; }

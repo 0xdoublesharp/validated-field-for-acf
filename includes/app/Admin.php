@@ -92,7 +92,10 @@ final class Admin {
                 foreach (Schema::table_objects() as $slug => $definition) {
                     if (!Permissions::can('read', $slug)) { continue; }
                     $descriptor = self::form_metadata($slug);
-                    if (!is_wp_error($descriptor)) { $items[] = $descriptor; }
+                    if (!is_wp_error($descriptor)) {
+                        $descriptor['query_types'] = array_intersect_key(Query::types($slug), $descriptor['fields']);
+                        $items[] = $descriptor;
+                    }
                 }
                 return $items;
             case 'schema':
@@ -105,7 +108,7 @@ final class Admin {
                 $saved = Schema::save_object($data['definition'] ?? []);
                 return is_wp_error($saved) ? $saved : Migrations::without_secrets($saved);
             case 'query':
-                $result = Query::run($object, $data['query'] ?? []);
+                $result = Query::workspace_page($object, $data['query'] ?? []);
                 if (is_wp_error($result)) { return $result; }
                 $columns = isset($data['columns']) ? Lists::normalize_columns($object,$data['columns']) : Lists::columns($object);
                 if (is_wp_error($columns)) { return $columns; }
@@ -138,7 +141,7 @@ final class Admin {
             case 'inline_update':
                 if (!is_string($data['field']??null) || !is_int($data['version']??null) || !array_key_exists('value',$data)) { return self::error('inline_input','Supply field, value and an integer version.'); }
                 return ListEditing::inline_update($id,$data['field'],$data['value'],$data['version']);
-            case 'table_preferences': return TablePreferences::get($object);
+            case 'table_preferences': return TablePreferences::get($object, ($data['include_available'] ?? false) === true);
             case 'save_table_preferences': return TablePreferences::save($object,$data['preferences']??[]);
             case 'delete_record': return Records::delete($id, ['source' => 'workspace']);
             case 'columns': return Lists::columns($object);

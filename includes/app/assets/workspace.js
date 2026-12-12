@@ -209,12 +209,18 @@
         if (error !== abandoned) notify(error.message, true);
       }
     };
-  const label = (name, control, help = "") =>
-    el("label", { class: "vf-field" }, [
+  const label = (name, control, help = "") => {
+    const simple = ["INPUT", "SELECT", "TEXTAREA"].includes(control.tagName);
+    // A wrapping label would activate the first checkbox or button in a group.
+    return el(simple ? "label" : "div", {
+      class: "vf-field",
+      ...(!simple ? { role: "group", "aria-label": name } : {}),
+    }, [
       el("span", { text: name }),
       control,
       help ? el("small", { text: help }) : null,
     ]);
+  };
   const input = (value = "", type = "text", attrs = {}) =>
     el("input", { type, value: value ?? "", ...attrs });
   const select = (choices, value = "") =>
@@ -616,14 +622,17 @@
       $(".vf-workspace-tools .vf-navigation-menu").prepend(edit);
     }
     $("#vf-header-actions").replaceChildren(...actions);
-    let results;
-    try { results = await Promise.all([
-      request("columns", { object: slug }),
-      premium.views ? premium.views(slug) : Promise.resolve([]),
-      request("table_preferences", { object: slug }),
-    ]); }
+    let columns, views, preferences;
+    try {
+      [views, preferences] = await Promise.all([
+        premium.views ? premium.views(slug) : Promise.resolve([]),
+        request("table_preferences", { object: slug, include_available: true }),
+      ]);
+      if (!current()) return false;
+      // Older servers return only personal preferences.
+      columns = preferences.available_columns ?? await request("columns", { object: slug });
+    }
     catch (error) { if (!current()) return false; throw error; }
-    const [columns, views, preferences] = results;
     if (!current()) return false;
     state.availableColumns = columns;
     state.columns = preferences.columns || columns;
@@ -634,29 +643,38 @@
     await load(current);
     return current() ? current : false;
   }
-  async function load(current = captureTable()) {
+  async function load(current = captureTable(), results = null, query = state.query, presentation = null) {
     if (!current()) return false;
     const generation = ++state.generation;
     $("#vf-content").setAttribute("aria-busy", "true");
     try {
       const result = await request("query", {
         object: state.object.slug,
-        query: state.query,
-        columns: state.columns.map(({ field, label, width, formatter }) => ({ field, ...(label ? { label } : {}), ...(width ? { width } : {}), ...(formatter ? { formatter } : {}) })),
+        query,
+        columns: (presentation?.columns ?? state.columns).map(({ field, label, width, formatter }) => ({ field, ...(label ? { label } : {}), ...(width ? { width } : {}), ...(formatter ? { formatter } : {}) })),
       });
       if (generation !== state.generation || !current()) return false;
+      if (presentation) {
+        state.columns = presentation.columns;
+        state.view = presentation.view;
+      }
+      state.query = { ...query, page: result.page };
       state.rows = result.items;
       state.selected.clear();
-      renderList(result);
+      renderList(result, results);
       return true;
     } catch (error) {
       if (generation === state.generation && current()) throw error;
     } finally {
-      if (generation === state.generation && current()) $("#vf-content").setAttribute("aria-busy", "false");
+      if (generation === state.generation) $("#vf-content").setAttribute("aria-busy", "false");
     }
     return false;
   }
-  function renderList(result) {
+  // Keep a proposed query out of the applied state until its rows arrive.
+  function loadQuery(current, query, presentation) {
+    return load(current, null, query, presentation);
+  }
+  function recordToolbar(results) {
     const current = captureNavigation();
     const search = input(state.query.search || "", "search", {
       "aria-label": "Search records",
@@ -670,9 +688,8 @@
       timer = setTimeout(
         safe(async () => {
           if (!intent()) return;
-          state.query.search = search.value;
-          state.query.page = 1;
-          await load(intent);
+          // Keep the live input, selection and keyboard focus during a search.
+          await load(intent, results, { ...state.query, search: search.value, page: 1 });
         }),
         350,
       );
@@ -714,13 +731,28 @@
     for (const [value, text] of [["cards", "Cards"], ["table", "Table"]]) {
       const choice = button(text, navigationAction(() => {
         state.layout = value;
-        renderList(result);
-        $('.vf-layout-switch [aria-pressed="true"]').focus();
+        results.querySelector(".vf-records").dataset.layout = value;
+        for (const item of layout.children) item.setAttribute("aria-pressed", String(item === choice));
+        choice.focus();
+        syncScrollCue();
       }), false, value);
       choice.setAttribute("aria-pressed", String(state.layout === value));
       layout.append(choice);
     }
     toolbar.append(layout);
+    return toolbar;
+  }
+  function renderList(result, results = null) {
+    const current = captureNavigation();
+    if (!results?.isConnected) {
+      results = el("div");
+      $("#vf-content").replaceChildren(recordToolbar(results), results);
+    } else {
+      // Paging can supersede a queued search. Only replace unapplied text.
+      const search = $('#vf-content [aria-label="Search records"]');
+      const applied = state.query.search || "";
+      if (search.value !== applied) search.value = applied;
+    }
     const all = input("", "checkbox", { "aria-label": "Select current page" });
     const selectionCount = el("span", { role: "status" });
     const selection = el("div", { class: "vf-selection-status" }, [
@@ -767,14 +799,14 @@
               onclick: safe(async () => {
                 const intent = beginTable(current);
                 if (!intent()) return;
-                state.query.sort = {
+                const sort = {
                   field: column.field,
                   direction:
                     primarySort?.field === column.field && ascending
                       ? "desc"
                       : "asc",
                 };
-                await load(intent);
+                await loadQuery(intent, { ...state.query, sort, page: 1 });
               }),
             })
           : el("span", { text: column.label });
@@ -851,45 +883,50 @@
         ]);
       }),
     );
+    const filters = state.query.filters;
+    const filtered = Array.isArray(filters) ? filters.length : filters?.conditions?.length;
+    const filterStatus = filtered && el("div", { class: "vf-applied-filters" }, [
+      el("strong", { text: "Filters applied" }),
+      button("Clear filters", navigationAction(async () => {
+        const intent = beginTable(current);
+        if (await load(intent, results, { ...state.query, filters: [], page: 1 }) && intent()) {
+          $('.vf-toolbar [data-icon="filter"]').focus();
+        }
+      })),
+    ]);
     const empty = el("div", { class: "vf-empty vf-results-empty" }, [
       el("h2", { text: "No records to show" }),
-      el("p", { text: state.query.search ? `No results for “${state.query.search}”. Try a different search or clear it.` : "If you have filters set, adjust them to show more records." }),
+      el("p", { text: state.query.search ? `No results for “${state.query.search}”. Try a different search or clear it.` : filtered ? "No records match these filters. Edit or clear them to see more records." : "There are no records to display yet." }),
       state.query.search ? button("Clear search", navigationAction(async () => {
-        state.query.search = ""; state.query.page = 1;
         const intent = beginTable(current);
-        if (await load(intent) && intent()) $('[aria-label="Search records"]').focus();
+        if (await loadQuery(intent, { ...state.query, search: "", page: 1 }) && intent()) $('[aria-label="Search records"]').focus();
       })) : null,
     ]);
-    const previous = button(
-      "Previous",
-      safe(async () => {
-        const intent = beginTable(current);
-        if (!intent()) return;
-        state.query.page--;
-        await load(intent);
-      }),
-    );
+    const changePage = page => navigationAction(async () => {
+      const intent = beginTable(current);
+      previous.disabled = next.disabled = true;
+      $("#vf-feedback").replaceChildren();
+      try {
+        await load(intent, results, { ...state.query, page });
+      } finally {
+        previous.disabled = result.page <= 1;
+        next.disabled = result.page >= result.total_pages;
+      }
+    }, current);
+    const previous = button("Previous", changePage(result.page - 1));
     previous.disabled = result.page <= 1;
-    const next = button(
-      "Next",
-      safe(async () => {
-        const intent = beginTable(current);
-        if (!intent()) return;
-        state.query.page++;
-        await load(intent);
-      }),
-    );
+    const next = button("Next", changePage(result.page + 1));
     next.disabled = result.page >= result.total_pages;
     updateSelection();
-    $("#vf-content").replaceChildren(
-      toolbar,
+    results.replaceChildren(
+      ...(filterStatus ? [filterStatus] : []),
       el("div", { class: "vf-table-wrap vf-records", "data-layout": state.layout, onscroll: syncScrollCue }, [
         el("table", { class: `vf-table${state.stickyHeader ? " vf-sticky-header" : ""}` }, [el("thead", {}, [head]), tbody]),
       ]),
       ...(!state.rows.length ? [empty] : []),
       selection,
       el("div", { class: "vf-pagination" }, [
-        el("span", { text: `${result.total} records` }),
+        el("span", { text: result.total === 1 ? "1 record" : `${result.total} records` }),
         el("div", {}, [
           previous,
           el("span", {
@@ -1415,13 +1452,14 @@
     const body = el("div");
     const rows = el("div");
     const current = structuredClone(state.query.filters || []);
+    const types = state.object.query_types;
     const fields = {
       title: "Title",
       status: "Status",
       ...Object.fromEntries(
-        Object.entries(state.object.fields).map(([name, field]) => [
+        Object.entries(state.object.fields).filter(([name]) => !types || Object.hasOwn(types, name)).map(([name, field]) => [
           name,
-          field.label,
+          field.label || name,
         ]),
       ),
     };
@@ -1445,22 +1483,43 @@
       const value = input(
         Array.isArray(filter.value)
           ? filter.value.join(",")
-          : filter.value || "",
+          : filter.value ?? "",
       );
+      const initialText = value.value;
+      const readList = () => Array.isArray(filter.value) && value.value === initialText
+        ? filter.value
+        : value.value.split(",").map(item => item.trim());
+      field.setAttribute("aria-label", "Filter field");
+      op.setAttribute("aria-label", "Comparison");
+      value.setAttribute("aria-label", "Comparison value");
+      const updateValue = () => {
+        const type = types?.[field.value];
+        for (const option of op.options) {
+          option.disabled = type === "list"
+            ? !["contains", "empty", "not_empty"].includes(option.value)
+            : type === "number" && ["contains", "starts_with"].includes(option.value);
+        }
+        if (op.selectedOptions[0].disabled) op.value = type === "list" ? "contains" : "eq";
+        value.disabled = ["empty", "not_empty"].includes(op.value);
+        value.placeholder = value.disabled ? "No value needed" : "Value";
+      };
+      field.addEventListener("change", updateValue);
+      op.addEventListener("change", updateValue);
+      updateValue();
+      const remove = button("×", () => row.remove());
+      remove.setAttribute("aria-label", "Remove filter");
       const row = el("div", { class: "vf-condition" }, [
         field,
         op,
         value,
-        button("×", () => row.remove()),
+        remove,
       ]);
       row.read = () => ({
         field: field.value,
         operator: op.value,
         ...(!["empty", "not_empty"].includes(op.value)
           ? {
-              value: ["in", "between"].includes(op.value)
-                ? value.value.split(",").map((v) => v.trim())
-                : value.value,
+              value: ["in", "between"].includes(op.value) ? readList() : value.value,
             }
           : {}),
       });
@@ -1480,9 +1539,8 @@
       body,
       async ({ current }) => {
         const intent = beginTable(current);
-        state.query.filters = [...rows.children].map((row) => row.read());
-        state.query.page = 1;
-        await load(intent);
+        const filters = [...rows.children].map((row) => row.read());
+        await loadQuery(intent, { ...state.query, filters, page: 1 });
       },
       "Apply filters",
     );
@@ -1694,7 +1752,7 @@
     safe(() => designer()),
   );
   const premium = {};
-  for (const entry of window.vfWorkspaceExtensions?.actions() || []) Object.assign(premium, entry.factory({ $, el, button, state, notify, request, safe, label, input, select, textValue, openDialog, closeDialog, fieldControl, captureNavigation, navigationAction, captureDialog, captureDialogIntent, captureTable, beginTable, owned, dialogAction, dialogIntent, beginDialog, dialogRequest, mutation, refreshDialog, init, load, download, config }));
+  for (const entry of window.vfWorkspaceExtensions?.actions() || []) Object.assign(premium, entry.factory({ $, el, button, state, notify, request, safe, label, input, select, textValue, openDialog, closeDialog, fieldControl, captureNavigation, navigationAction, captureDialog, captureDialogIntent, captureTable, beginTable, owned, dialogAction, dialogIntent, beginDialog, dialogRequest, mutation, refreshDialog, init, load, loadQuery, download, config }));
   async function configurationExport() { const { request } = owned(captureDialog()); download({ filename: 'vf-configuration.json', content: JSON.stringify(await request('configuration_export'), null, 2), mime_type: 'application/json' }); }
   safe(init)();
 })();
