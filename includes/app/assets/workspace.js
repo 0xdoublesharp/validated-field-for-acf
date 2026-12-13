@@ -894,7 +894,7 @@
         }
       })),
     ]);
-    const empty = el("div", { class: "vf-empty vf-results-empty" }, [
+    const empty = !state.rows.length && el("div", { class: "vf-empty vf-results-empty" }, [
       el("h2", { text: "No records to show" }),
       el("p", { text: state.query.search ? `No results for “${state.query.search}”. Try a different search or clear it.` : filtered ? "No records match these filters. Edit or clear them to see more records." : "There are no records to display yet." }),
       state.query.search ? button("Clear search", navigationAction(async () => {
@@ -902,7 +902,9 @@
         if (await loadQuery(intent, { ...state.query, search: "", page: 1 }) && intent()) $('[aria-label="Search records"]').focus();
       })) : null,
     ]);
-    const changePage = page => navigationAction(async () => {
+    const changePage = page => navigationAction(async event => {
+      const trigger = event.currentTarget;
+      const hadFocus = document.activeElement === trigger;
       const intent = beginTable(current);
       previous.disabled = next.disabled = true;
       $("#vf-feedback").replaceChildren();
@@ -911,6 +913,14 @@
       } finally {
         previous.disabled = result.page <= 1;
         next.disabled = result.page >= result.total_pages;
+        // Disabling a focused button may blur it before the new pager arrives.
+        if (hadFocus && intent() && (document.activeElement === document.body || document.activeElement === trigger)) {
+          const pager = results.querySelector(".vf-pagination");
+          const direction = trigger === next ? "last-child" : "first-child";
+          const target = pager.querySelector(`button:${direction}:enabled`) ||
+            pager.querySelector("button:enabled") || pager.querySelector("[tabindex]");
+          target.focus();
+        }
       }
     }, current);
     const previous = button("Previous", changePage(result.page - 1));
@@ -923,13 +933,14 @@
       el("div", { class: "vf-table-wrap vf-records", "data-layout": state.layout, onscroll: syncScrollCue }, [
         el("table", { class: `vf-table${state.stickyHeader ? " vf-sticky-header" : ""}` }, [el("thead", {}, [head]), tbody]),
       ]),
-      ...(!state.rows.length ? [empty] : []),
+      ...(empty ? [empty] : []),
       selection,
       el("div", { class: "vf-pagination" }, [
         el("span", { text: result.total === 1 ? "1 record" : `${result.total} records` }),
         el("div", {}, [
           previous,
           el("span", {
+            tabindex: "-1",
             text: `Page ${result.page} of ${Math.max(1, result.total_pages)}`,
           }),
           next,
