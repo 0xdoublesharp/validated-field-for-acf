@@ -15,7 +15,6 @@ final class Query {
      * @param array $args page, per_page, search, sort, filters and metrics; advanced forms require Pro.
      * @param string[]|null $native_statuses Trusted native-adapter context, never request input.
      * @return array|\WP_Error items, total, page, per_page, total_pages and optional metrics.
-     * @see docs/platform/table-query-implementation.md For filter, sort and metric shapes.
      */
     public static function run(string $object, array $args = [], ?array $native_statuses = null) {
         return self::execute($object, $args, $native_statuses, false);
