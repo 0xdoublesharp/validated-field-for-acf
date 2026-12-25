@@ -336,9 +336,15 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
 
   function optional(original, title, make, seed = {}) {
     const enabled = scalarControl(original !== undefined, 'checkbox');
-    const editor = make(original === undefined ? clone(seed) : original);
-    const content = node('div', { hidden: !enabled.element.checked }, [editor.element]);
-    enabled.element.addEventListener('change', () => { content.hidden = !enabled.element.checked; });
+    const content = node('div');
+    let editor;
+    const refresh = () => {
+      content.hidden = !enabled.element.checked;
+      if (content.hidden || editor) return;
+      editor = make(original === undefined ? clone(seed) : original);
+      content.append(editor.element);
+    };
+    enabled.element.addEventListener('change', refresh); refresh();
     return {
       element: legend(title, label(`Enable ${title.toLowerCase()}`, enabled.element), content),
       read: () => {
@@ -351,14 +357,14 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
   }
 
   // Lists preserve their original array/map shape and every untouched entry.
-  function collection(original, { title, make, create = () => ({}), keyOf, fields = false, minimum = 0, maximum = Infinity, open = false }) {
+  function collection(original, { title, make, create = () => ({}), keyOf, order = [], fields = false, minimum = 0, maximum = Infinity, open = false }) {
     if (original !== undefined && !Array.isArray(original) && !object(original)) {
       return { element: help(`${title}: an existing extension value is retained. Remove or replace it in its owning integration.`), read: () => clone(original) };
     }
     const rows = [];
     const container = node('div', { class: 'vfd-list' });
     const status = node('span', { class: 'vfd-sr', 'aria-live': 'polite' });
-    const entries = Array.isArray(original) ? original.map((value, index) => [String(index), value]) : Object.entries(original || {});
+    const entries = Array.isArray(original) ? original.map((value, index) => [String(index), value]) : Object.entries(original || {}).sort(([a], [b]) => order.indexOf(a) - order.indexOf(b));
     const originalKeys = entries.map(([key]) => key);
     const refresh = () => {
       rows.forEach((row, index) => {
@@ -371,6 +377,8 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
       add.disabled = rows.length >= maximum;
       container.replaceChildren(...rows.map(row => row.element));
     };
+    // Adding, moving and removing rows touch no control, so report them to the surrounding form.
+    const changed = () => container.dispatchEvent(new global.Event('change', { bubbles: true }));
     const insert = (value, key, isNew = false) => {
       const editor = make(value, key, isNew);
       const summary = node('summary', { text: title });
@@ -380,7 +388,7 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
         const next = index + delta;
         if (next < 0 || next >= rows.length) return;
         rows.splice(index, 1); rows.splice(next, 0, row);
-        refresh();
+        refresh(); changed();
         (delta < 0 ? row.up : row.down).focus();
         status.textContent = `${title} moved to position ${next + 1}.`;
       };
@@ -388,7 +396,7 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
       row.down = button('Move down', () => move(1), { 'aria-label': `Move ${title.toLowerCase()} down` });
       row.remove = button('Remove', () => {
         const index = rows.indexOf(row);
-        rows.splice(index, 1); refresh();
+        rows.splice(index, 1); refresh(); changed();
         (rows[index]?.summary || rows[index - 1]?.summary || add).focus();
         status.textContent = `${title} removed.`;
       }, { 'aria-label': `Remove ${title.toLowerCase()}` });
@@ -403,7 +411,7 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
     };
     const add = button(`+ Add ${title.toLowerCase()}`, () => {
       const row = insert(create(), `new_${uid()}`, true);
-      refresh();
+      refresh(); changed();
       row.editor.element.querySelector('input,select,textarea,button')?.focus();
       status.textContent = `${title} added.`;
     });
@@ -413,6 +421,7 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
       element: node('div', { class: 'vfd-collection' }, [container, add, status]),
       editorAt: index => rows[index]?.editor,
       choices: () => rows.map(row => row.editor.choice?.()).filter(Boolean),
+      keys: () => rows.map((row, index) => keyOf ? keyOf(row.editor, row.key) : String(index)),
       read() {
         const values = rows.map(row => ({ key: keyOf ? keyOf(row.editor, row.key) : row.key, value: row.editor.read() }));
         const unchanged = rows.length === entries.length && rows.every((row, index) => row.key === originalKeys[index] && same(values[index].value, entries[index][1]) && (!keyOf || values[index].key === originalKeys[index]));
@@ -423,7 +432,7 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
     };
   }
 
-  function typedValue(original, title = 'Value', { scalar = false, depth = 0 } = {}) {
+  function typedValue(original, title = 'Value', { scalar = false, depth = 0, order } = {}) {
     if (depth > 12) return { element: help('This deeply nested value is retained without modification.'), read: () => clone(original) };
     const typeOf = value => value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value === 'object' ? 'object' : typeof value === 'boolean' ? 'boolean' : typeof value === 'number' ? 'number' : 'string';
     const initialType = typeOf(original);
@@ -437,7 +446,7 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
       if (kind === 'array') {
         editor = collection(value, { title: 'Value', create: () => '', make: item => typedValue(item, 'List item', { depth: depth + 1 }) });
       } else if (kind === 'object') {
-        editor = collection(value, { title: 'Property', create: () => '', keyOf: child => child.key(), make: (item, key, isNew) => {
+        editor = collection(value, { title: 'Property', order, create: () => '', keyOf: child => child.key(), make: (item, key, isNew) => {
           const name = scalarControl(isNew ? '' : key);
           const child = typedValue(item, 'Property value', { depth: depth + 1 });
           return { element: node('div', {}, [label('Property name', name.element), child.element]), key: () => name.element.value, read: child.read };
@@ -463,6 +472,7 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
     render(original, initialType);
     return {
       element: legend(title, label('Value type', type.element), body),
+      keys: () => editor.keys?.() || [],
       read: () => {
         const value = editor.read();
         return !type.dirty() && same(value, original) ? clone(original) : currentType === 'null' ? null : value;
@@ -595,8 +605,11 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
     const readonly = property(editor, original, 'readonly', 'Read only', 'checkbox');
     const unique = property(editor, original, 'unique', 'Unique value', 'checkbox');
     const basic = grid(title.element, name.element, type.element, required.element, readonly.element, unique.element);
-    const choices = typedValue(original.choices === undefined ? {} : original.choices, 'Choices');
-    const choicesEditor = { ...choices, read: () => { const value = choices.read(); return original.choices === undefined && same(value, {}) ? undefined : value; } };
+    // A PHP map with sequential keys arrives as a list. Its positions are stored values, so edit them as names.
+    const initialChoices = Array.isArray(original.choices) ? { ...original.choices } : original.choices ?? {};
+    const choices = typedValue(initialChoices, 'Choices', { order: original.choice_order });
+    const choicesEditor = { ...choices, read: () => { const value = choices.read(); return same(value, initialChoices) ? clone(original.choices) : value; } };
+    editor.bind('choice_order', { read: () => { const keys = choices.keys(); return keys.length ? keys : undefined; } });
     const defaults = optional(original.default_value, 'Default value', value => typedValue(value, 'Default'), '');
     const settings = details('Choices, defaults and native constraints',
       property(editor, original, 'instructions', 'Instructions', 'textarea').element,
@@ -649,7 +662,7 @@ function buildDesigner({ definition = {}, schema = {}, roles = {} } = {}) {
       layoutHolder.hidden = type.control.value !== 'flexible_content' && !own(original, 'layouts');
     };
     type.control.addEventListener('change', refresh); refresh();
-    const known = ['key', 'name', 'label', 'type', 'required', 'readonly', 'unique', 'instructions', 'placeholder', 'choices', 'default_value',
+    const known = ['key', 'name', 'label', 'type', 'required', 'readonly', 'unique', 'instructions', 'placeholder', 'choices', 'choice_order', 'default_value',
       'min', 'max', 'step', 'minlength', 'maxlength', 'rows', 'multiple', 'allow_null', 'return_format', 'display_format',
       'required_when', 'readonly_when', 'conditional_defaults', 'vf_rules', 'formula', 'rollup', 'business', 'relationship',
       'read_roles', 'write_roles', 'sub_fields', 'layouts', 'sub_field'];

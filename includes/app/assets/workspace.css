@@ -264,6 +264,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.vf-table th[style*="width"] { max-width: none; }
 .vf-table tbody tr:hover {
   background: #f8faff;
 }
@@ -488,10 +489,11 @@
 }
 .vf-condition {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr auto;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
   gap: 8px;
   margin-bottom: 8px;
 }
+.vf-condition > * { min-width: 0; max-width: 100%; }
 .vf-section-title {
   font-size: 15px;
   margin: 24px 0 12px;
@@ -499,7 +501,8 @@
 .vf-danger {
   color: #a22c27;
 }
-.vf-dialog-error {
+.vf-dialog-error,
+.vf-dialog-notice {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -552,7 +555,7 @@
     grid-template-columns: 1fr;
   }
   .vf-condition {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .vf-main {
     padding: 22px 16px;

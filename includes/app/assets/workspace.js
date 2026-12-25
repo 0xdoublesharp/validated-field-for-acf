@@ -113,6 +113,7 @@
     const current = fieldOwner(event.currentTarget);
     if (!current() || action.busy) throw abandoned;
     pendingDialog = null; ++dialogGeneration;
+    clearNotice();
     return action({ ...owned(current), control: event.currentTarget }, event);
   });
   // A toolbar lookup reserves replacement intent without abandoning the visible draft.
@@ -123,47 +124,52 @@
     catch (error) { if (current()) pendingDialog = null; throw error; }
   });
   function mutation(write, complete, table = false) {
-    let committed = false, result, running = false;
+    let committed = false, result, title, running = false;
     const recover = async function(initial) {
       if (running || !initial.current()) throw abandoned;
       running = true;
       const operation = table ? { ...owned(beginTable(initial.current)), control: initial.control } : initial;
-      const control = operation.control, title = control?.textContent;
+      const control = operation.control, session = dialogSession, submit = $("#vf-dialog-submit");
+      // Another action in this dialog would abandon the write before its result appears.
+      const held = [...$("#vf-dialog-body").querySelectorAll("button"), submit].filter(node => !node.disabled);
+      held.forEach(node => { node.disabled = true; });
+      if (!committed) title = control?.textContent;
       try {
-        if (control) control.disabled = true;
         if (!committed) { result = await write(operation); committed = true; }
         if (!operation.current()) throw abandoned;
         if (control) {
-          control.disabled = true;
-          control.textContent = control === $("#vf-dialog-submit") ? "Retry refresh" : "Retry";
-          if (control === $("#vf-dialog-submit")) {
-            $("#vf-dialog-body").querySelector(".vf-record-form")?.removeAttribute("data-record-dirty");
+          control.textContent = control === submit ? "Retry refresh" : "Retry";
+          if (control === submit) {
+            $("#vf-dialog-body").querySelector("[data-record-dirty]")?.removeAttribute("data-record-dirty");
             $("#vf-dialog-body").querySelectorAll("input,select,textarea,button").forEach(node => { node.disabled = true; });
           }
         }
         if (await complete(operation, result) === false) throw abandoned;
         committed = false; result = undefined;
-        if (!control && operation.current()) $("#vf-feedback").replaceChildren();
         if (control && operation.current()) control.textContent = title;
-      } catch (error) {
-        if (error === abandoned || !committed || control) throw error;
-        notify(error.message, true);
-        $("#vf-feedback").append(button("Retry refresh", safe(() => committed && !running && recover(initial))));
       } finally {
         running = false;
-        if (control && operation.current()) control.disabled = false;
+        // The submit button belongs to its dialog. A saved form stays frozen until its refresh succeeds.
+        held.forEach(node => {
+          if (node === submit ? session === dialogSession : control !== submit || !committed) node.disabled = false;
+        });
       }
     };
     Object.defineProperty(recover, "busy", { get: () => running });
     return recover;
   }
-  const notify = (message, error = false) =>
-    $("#vf-feedback").replaceChildren(
-      el("div", {
-        class: `vf-alert${error ? " vf-error" : ""}`,
-        text: message,
-      }),
-    );
+  const clearNotice = () => $("#vf-dialog-body").querySelector(".vf-dialog-notice")?.remove();
+  const notify = (message, error = false) => {
+    const banner = (modal = false) => el("div", {
+      class: `vf-alert${error ? " vf-error" : ""}${modal ? " vf-dialog-notice" : ""}`,
+      ...(modal ? { role: error ? "alert" : "status" } : {}),
+      text: message,
+    });
+    $("#vf-feedback").replaceChildren(banner());
+    clearNotice();
+    // A modal covers the page feedback and hides it from assistive technology.
+    if ($("#vf-dialog").open && presentationMode !== "panel") $("#vf-dialog-body").prepend(banner(true));
+  };
   const request = async (operation, data = {}) => {
     const body = new URLSearchParams({
       action: "acf_vf_workspace",
@@ -223,15 +229,14 @@
   };
   const input = (value = "", type = "text", attrs = {}) =>
     el("input", { type, value: value ?? "", ...attrs });
-  const select = (choices, value = "") =>
-    el(
+  // Integer-like object keys sort first, so ordered choices arrive as pairs.
+  const select = (choices, value = "") => {
+    const entries = Array.isArray(choices) ? [...choices] : Object.entries(choices);
+    if (value !== "" && !entries.some(([key]) => key === String(value))) entries.push([String(value), String(value)]);
+    return el(
       "select",
       {},
-      Object.entries(
-        value !== "" && !Object.hasOwn(choices, String(value))
-          ? { ...choices, [value]: String(value) }
-          : choices,
-      ).map(([key, title]) =>
+      entries.map(([key, title]) =>
         el("option", {
           value: key,
           text: title,
@@ -239,6 +244,9 @@
         }),
       ),
     );
+  };
+  const choiceEntries = ({ choices, choice_order: order = [] }) =>
+    Object.entries(choices || {}).sort(([a], [b]) => order.indexOf(a) - order.indexOf(b));
   const textValue = (value) =>
     value == null
       ? ""
@@ -254,6 +262,7 @@
   let dialogGeneration = 0;
   let dialogSession = null;
   let pendingDialog = null;
+  let savingDialog = null;
   const fieldOwners = new WeakMap();
   function fieldOwner(node) {
     const initial = captureDialog();
@@ -308,9 +317,9 @@
     catch (error) { if (ownsDialog()) { pendingDialog = null; throw error; } }
   }
   function canLeaveRecord() {
-    return !recordEditor || !$("#vf-dialog").open ||
+    return !$("#vf-dialog").open ||
       !$("#vf-dialog-body").querySelector('[data-record-dirty="true"]') ||
-      window.confirm("Discard the unsaved changes to this record?");
+      window.confirm(`Discard the unsaved changes to this ${recordEditor ? "record" : "object"}?`);
   }
   function syncEditorState() {
     const dialog = $("#vf-dialog"), open = recordEditor && dialog.open;
@@ -322,6 +331,9 @@
       if (editing) row.setAttribute("aria-current", "true");
       else row.removeAttribute("aria-current");
     });
+    // The side panel leaves the table live, where a new action would abandon a pending save.
+    const saving = dialog.open && !!savingDialog && savingDialog === dialogSession;
+    for (const region of [$(".vf-header"), $("#vf-content")]) region?.toggleAttribute("inert", saving);
     syncScrollCue();
   }
   function syncScrollCue() {
@@ -382,8 +394,9 @@
       return submit({ ...owned(current), control: $("#vf-dialog-submit") });
     } : null;
     presentDialog();
+    const focused = document.activeElement;
     setTimeout(
-      () => generation === dialogGeneration &&
+      () => generation === dialogGeneration && document.activeElement === focused &&
         $("#vf-dialog-body")
           .querySelector(record ? "input,select,textarea" : "input,select,textarea,button")
           ?.focus(),
@@ -428,11 +441,13 @@
     let generation;
     const submit = $("#vf-dialog-submit");
     submit.disabled = true;
+    clearNotice();
     $("#vf-dialog-body").querySelector(".vf-dialog-error")?.remove();
     $("#vf-dialog-body").querySelectorAll("[data-vf-field]").forEach(clearFieldError);
     try {
       const completion = dialogSubmit();
       generation = dialogGeneration;
+      savingDialog = session; syncEditorState();
       await completion;
       if (generation === dialogGeneration && session === dialogSession) closeDialog();
     } catch (error) {
@@ -456,9 +471,14 @@
         control.setAttribute("aria-describedby", [control.getAttribute("aria-describedby"), id].filter(Boolean).join(" "));
         first ||= control;
       }
+      const panel = first?.closest('[role="tabpanel"][hidden]');
+      if (panel) document.getElementById(panel.getAttribute("aria-labelledby"))?.click();
       (first || summary).focus();
     } finally {
-      if (generation !== undefined && session === dialogSession) submit.disabled = false;
+      if (generation !== undefined && session === dialogSession) {
+        submit.disabled = false;
+        savingDialog = null; syncEditorState();
+      }
     }
   });
   async function init(onApplied = null, sourceDialog = null) {
@@ -473,7 +493,7 @@
     catch (error) {
       if (generation !== refreshGeneration) return false;
       refreshing = false;
-      $("#vf-content").setAttribute("aria-busy", "false");
+      showFailure("Your workspace could not be loaded", "Check your connection, then try again.", () => init());
       throw error;
     }
     if (generation !== refreshGeneration) return false;
@@ -582,9 +602,20 @@
     if (state.object && onApplied) onApplied();
     return true;
   }
+  function showFailure(title, hint, retry, toolbar = false) {
+    const content = $("#vf-content");
+    const again = button("Try again", safe(async () => {
+      try { await retry(); }
+      finally { if (document.activeElement === document.body) content.querySelector("input,button")?.focus(); }
+    }), true);
+    const results = el("div", {}, [el("div", { class: "vf-empty" }, [el("h2", { text: title }), el("p", { text: hint }), again])]);
+    content.setAttribute("aria-busy", "false");
+    content.replaceChildren(...(toolbar ? [recordToolbar(results)] : []), results);
+  }
   async function choose(slug, sourceDialog = null) {
     const object = state.objects.find((object) => object.slug === slug);
-    if (!object || !canLeaveRecord()) return false;
+    // An independent dialog stays open across navigation, so its draft is safe.
+    if (!object || (!dialogSession?.independent && !canLeaveRecord())) return false;
     ++navigationGeneration;
     ++state.generation;
     rebindDialog(sourceDialog);
@@ -593,8 +624,12 @@
     const current = beginTable();
     state.query = { page: 1, per_page: 20 };
     state.view = "";
+    state.rows = [];
     state.selected.clear();
+    shown = null;
     $("#vf-feedback").replaceChildren();
+    $("#vf-content").setAttribute("aria-busy", "true");
+    $("#vf-content").replaceChildren(el("div", { class: "vf-empty", text: "Loading records…" }));
     $("#vf-title").textContent = state.object.label;
     $(".vf-object-current").textContent = state.object.label;
     $(".vf-object-current").setAttribute("aria-label", "Switch object, current: " + state.object.label);
@@ -622,25 +657,29 @@
       $(".vf-workspace-tools .vf-navigation-menu").prepend(edit);
     }
     $("#vf-header-actions").replaceChildren(...actions);
-    let columns, views, preferences;
+    let ready = false;
     try {
-      [views, preferences] = await Promise.all([
+      const [views, preferences] = await Promise.all([
         premium.views ? premium.views(slug) : Promise.resolve([]),
         request("table_preferences", { object: slug, include_available: true }),
       ]);
       if (!current()) return false;
       // Older servers return only personal preferences.
-      columns = preferences.available_columns ?? await request("columns", { object: slug });
+      const columns = preferences.available_columns ?? await request("columns", { object: slug });
+      if (!current()) return false;
+      state.availableColumns = columns;
+      state.columns = preferences.columns || columns;
+      state.stickyHeader = preferences.sticky_header !== false;
+      state.views = views;
+      ready = true;
+      await premium.applyDefault?.(current);
+      if (!current()) return false;
+      await load(current);
+    } catch (error) {
+      if (!current()) return false;
+      showFailure("Records could not be loaded", ready ? "Try again, or use the filters to narrow the list." : "Check your connection, then try again.", () => choose(slug), ready);
+      throw error;
     }
-    catch (error) { if (!current()) return false; throw error; }
-    if (!current()) return false;
-    state.availableColumns = columns;
-    state.columns = preferences.columns || columns;
-    state.stickyHeader = preferences.sticky_header !== false;
-    state.views = views;
-    await premium.applyDefault?.(current);
-    if (!current()) return false;
-    await load(current);
     return current() ? current : false;
   }
   async function load(current = captureTable(), results = null, query = state.query, presentation = null) {
@@ -672,7 +711,7 @@
   }
   // Keep a proposed query out of the applied state until its rows arrive.
   function loadQuery(current, query, presentation) {
-    return load(current, null, query, presentation);
+    return load(current, shown?.results, query, presentation);
   }
   function recordToolbar(results) {
     const current = captureNavigation();
@@ -731,7 +770,7 @@
     for (const [value, text] of [["cards", "Cards"], ["table", "Table"]]) {
       const choice = button(text, navigationAction(() => {
         state.layout = value;
-        results.querySelector(".vf-records").dataset.layout = value;
+        results.querySelector(".vf-records")?.setAttribute("data-layout", value);
         for (const item of layout.children) item.setAttribute("aria-pressed", String(item === choice));
         choice.focus();
         syncScrollCue();
@@ -742,17 +781,20 @@
     toolbar.append(layout);
     return toolbar;
   }
+  // Paging can supersede a queued search. Only replace unapplied text.
+  function syncSearch() {
+    const search = $('#vf-content [aria-label="Search records"]');
+    const applied = state.query.search || "";
+    if (search.value !== applied) search.value = applied;
+  }
+  let shown = null;
   function renderList(result, results = null) {
     const current = captureNavigation();
     if (!results?.isConnected) {
       results = el("div");
       $("#vf-content").replaceChildren(recordToolbar(results), results);
-    } else {
-      // Paging can supersede a queued search. Only replace unapplied text.
-      const search = $('#vf-content [aria-label="Search records"]');
-      const applied = state.query.search || "";
-      if (search.value !== applied) search.value = applied;
-    }
+    } else syncSearch();
+    shown = { result, results };
     const all = input("", "checkbox", { "aria-label": "Select current page" });
     const selectionCount = el("span", { role: "status" });
     const selection = el("div", { class: "vf-selection-status" }, [
@@ -806,7 +848,8 @@
                       ? "desc"
                       : "asc",
                 };
-                await loadQuery(intent, { ...state.query, sort, page: 1 });
+                if (await loadQuery(intent, { ...state.query, sort, page: 1 }) && document.activeElement === document.body)
+                  $(`#vf-content th[data-field="${column.field}"] .vf-sort`).focus({ preventScroll: true });
               }),
             })
           : el("span", { text: column.label });
@@ -980,21 +1023,39 @@
       return request("quick_add", { object: state.object.slug, payload: { title: title.value, fields } });
     }, async ({ load }) => { await load(); notify("Record added."); }), "Add record");
   }
-  const writePersonalColumns = (columns, sticky, { request }) => request("save_table_preferences", { object: state.object.slug, preferences: { columns: columns.map(({ field, width }) => ({ field, ...(width ? { width } : {}) })), sticky_header: sticky } });
-  async function applyPersonalColumns({ load }, saved) {
-    state.columns = saved.columns;
-    state.stickyHeader = saved.sticky_header;
-    await load();
+  // Preference writes replace each other. Send them in order and skip any superseded while waiting.
+  const columnWrites = new Map();
+  function writePersonalColumns(columns, sticky, send = request) {
+    const object = state.object.slug;
+    const preferences = { columns: columns.map(({ field, width }) => ({ field, ...(width ? { width } : {}) })), sticky_header: sticky };
+    const latest = () => columnWrites.get(object) === settled;
+    const write = Promise.resolve(columnWrites.get(object)).then(() => {
+      if (!latest()) throw abandoned;
+      return send("save_table_preferences", { object, preferences });
+    }).catch(error => { throw latest() ? error : abandoned; });
+    const settled = write.catch(() => {});
+    columnWrites.set(object, settled);
+    return write;
   }
-  async function savePersonalColumns(columns, sticky, current) {
-    if (!current()) return;
-    await mutation(operation => writePersonalColumns(columns, sticky, operation), applyPersonalColumns)(owned(current));
+  async function applyPersonalColumns({ current, wait }, saved) {
+    const source = ({ field, formatter }) => `${field}|${formatter || ""}`, loaded = new Set(state.columns.map(source));
+    state.stickyHeader = saved.sticky_header;
+    if (!shown || saved.columns.some(column => !loaded.has(source(column))))
+      return wait(loadQuery(current, state.query, { columns: saved.columns, view: state.view }));
+    state.columns = saved.columns;
+    renderList(shown.result, shown.results);
+  }
+  function keepColumns(columns, intent) {
+    state.columns = columns;
+    writePersonalColumns(columns, state.stickyHeader).catch(error => {
+      if (error !== abandoned && intent()) notify(`Your column layout was not saved. ${error.message}`, true);
+    });
   }
   let draggedColumn = "";
   function columnHeader(header, column, current) {
     header.addEventListener("dragstart", event => { draggedColumn = column.field; event.dataTransfer?.setData("text/plain", column.field); });
     header.addEventListener("dragover", event => event.preventDefault());
-    header.addEventListener("drop", safe(async event => {
+    header.addEventListener("drop", event => {
       event.preventDefault();
       if (!current()) return;
       const from = state.columns.findIndex(item => item.field === draggedColumn);
@@ -1002,30 +1063,45 @@
       draggedColumn = "";
       if (from < 0 || to < 0 || from === to) return;
       const columns = [...state.columns]; const [moved] = columns.splice(from, 1); columns.splice(to, 0, moved);
-      await savePersonalColumns(columns, state.stickyHeader, beginTable(current));
-    }));
-    const initialWidth = () => Math.min(1200, Math.max(40, Math.round(header.getBoundingClientRect().width || parseInt(column.width, 10) || 160)));
-    const handle = el("span", { class: "vf-column-resize", role: "separator", tabindex: 0, "aria-orientation": "vertical", "aria-label": `Resize ${column.label}`, "aria-valuemin": 40, "aria-valuemax": 1200, "aria-valuenow": initialWidth() });
-    const resize = async (width, intent) => {
-      width = Math.min(1200, Math.max(40, width));
-      await savePersonalColumns(state.columns.map(item => item.field === column.field ? { ...item, width: `${width}px` } : item), state.stickyHeader, intent);
+      keepColumns(columns, beginTable(current));
+      renderList(shown.result, shown.results);
+    });
+    let width = column.width || "";
+    const bounded = pixels => Math.min(1200, Math.max(40, Math.round(pixels)));
+    const measured = () => bounded(header.getBoundingClientRect().width || parseInt(width, 10) || 160);
+    const handle = el("span", { class: "vf-column-resize", role: "separator", tabindex: 0, "aria-orientation": "vertical", "aria-label": `Resize ${column.label}`, "aria-valuemin": 40, "aria-valuemax": 1200, "aria-valuenow": measured() });
+    const size = pixels => { header.style.width = `${pixels}px`; handle.setAttribute("aria-valuenow", pixels); };
+    const resize = (pixels, intent) => {
+      if (!intent()) return;
+      size(pixels);
+      width = `${pixels}px`;
+      keepColumns(state.columns.map(item => item.field === column.field ? { ...item, width } : item), intent);
+      syncSearch();
     };
-    handle.addEventListener("keydown", safe(async event => {
+    handle.addEventListener("keydown", event => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault(); event.stopPropagation();
-      await resize(event.key === "Home" ? 40 : event.key === "End" ? 1200 : initialWidth() + (event.key === "ArrowRight" ? 10 : -10), beginTable(current));
-    }));
+      resize(event.key === "Home" ? 40 : event.key === "End" ? 1200 : bounded(measured() + (event.key === "ArrowRight" ? 10 : -10)), beginTable(current));
+    });
     handle.addEventListener("pointerdown", event => {
       event.preventDefault(); event.stopPropagation();
       const intent = beginTable(current);
-      const x = event.clientX, start = initialWidth(); let width = start;
-      const move = e => { width = Math.min(1200, Math.max(40, start + e.clientX - x)); header.style.width = `${width}px`; handle.setAttribute("aria-valuenow", width); };
-      const end = safe(async () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", end); document.removeEventListener("pointercancel", cancel); await resize(width, intent); });
-      const cancel = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", end); document.removeEventListener("pointercancel", cancel); header.style.width = column.width || ""; };
+      const x = event.clientX, start = measured(); let pixels = start;
+      const move = e => { pixels = bounded(start + e.clientX - x); size(pixels); };
+      const stop = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", end); document.removeEventListener("pointercancel", cancel); };
+      const end = () => { stop(); resize(pixels, intent); };
+      const cancel = () => { stop(); size(start); header.style.width = width; };
       document.addEventListener("pointermove", move); document.addEventListener("pointerup", end); document.addEventListener("pointercancel", cancel);
     });
     header.append(handle);
   }
+  // Repeated rows ask for the same choices at once, so they share one request.
+  const lookups = new Map();
+  const lookup = (operation, data) => {
+    const key = JSON.stringify([operation, data]);
+    if (!lookups.has(key)) lookups.set(key, request(operation, data).finally(() => lookups.delete(key)));
+    return lookups.get(key);
+  };
   function fieldControl(field, value) {
     const type = field.type;
     if (field.relationship?.object) {
@@ -1063,9 +1139,10 @@
       const loadChoices = (term, current) => {
         if (current !== generation || !ownsField()) return;
         feedback.textContent = "Searching records…";
-        request("query", {
+        lookup("query", {
           object: field.relationship.object,
           query: { per_page: 100, ...(term ? { search: term } : {}) },
+          columns: [],
         })
         .then(async (result) => {
           if (current !== generation || !ownsField()) return;
@@ -1092,7 +1169,7 @@
             : `${result.items.length} matching records. Selected records are kept.`;
           await Promise.allSettled(selected.filter((id) => !returned.has(id) && !lookedUp.has(id)).map(async (id) => {
             lookedUp.add(id);
-            const record = await request("record", { id });
+            const record = await lookup("record", { id });
             if (current === generation && ownsField() && record.id === id && record.object === field.relationship.object)
               if (options.has(id)) options.get(id).textContent = record.title || "#" + id;
           }));
@@ -1103,11 +1180,20 @@
           notify(error.message, true);
         });
       };
+      const find = (delay) => {
+        clearTimeout(timer);
+        clearNotice();
+        const current = ++generation;
+        timer = setTimeout(() => loadChoices(search.value, current), delay);
+      };
       search.addEventListener("input", (event) => {
         event.stopPropagation();
-        clearTimeout(timer);
-        const current = ++generation;
-        timer = setTimeout(() => loadChoices(search.value, current), 350);
+        find(350);
+      });
+      search.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        find(0);
       });
       search.addEventListener("change", (event) => event.stopPropagation());
       loadChoices("", ++generation);
@@ -1147,7 +1233,7 @@
       !field.multiple &&
       field.choices
     ) {
-      const node = select({ "": "Choose…", ...field.choices }, value ?? "");
+      const node = select([["", "Choose…"], ...choiceEntries(field)], value ?? "");
       return { node, read: () => node.value };
     }
     if (type === "group") {
@@ -1221,7 +1307,7 @@
     }
     if (type === "checkbox" || (type === "select" && field.multiple)) {
       const node = el("fieldset", { class: "vf-designer-row" });
-      const choices = Object.entries(field.choices || {}).map(
+      const choices = choiceEntries(field).map(
         ([key, title]) => {
           const control = input(key, "checkbox", {
             checked: Array.isArray(value) && value.map(String).includes(key),
@@ -1566,7 +1652,10 @@
       const visible = input("", "checkbox", { checked: selected.has(column.field), "aria-label": `Show ${column.label}` });
       const width = input(column.width || "", "text", { "aria-label": `Width of ${column.label}`, placeholder: "160px or 20%" });
       const row = el("div", { class: "vf-column-control", "data-column": column.field });
-      const up = button("↑", () => { if (row.previousElementSibling) rows.insertBefore(row, row.previousElementSibling); });
+      const up = button("↑", () => {
+        if (row.previousElementSibling) rows.insertBefore(row, row.previousElementSibling);
+        up.focus();
+      });
       up.setAttribute("aria-label", `Move ${column.label} up`);
       const down = button("↓", () => { if (row.nextElementSibling) rows.insertBefore(row.nextElementSibling, row); });
       down.setAttribute("aria-label", `Move ${column.label} down`);
@@ -1576,7 +1665,7 @@
     }
     const body = el("div", {}, [el("p", { class: "vf-help", text: "Choose the columns to show and set their widths. Use the move buttons or drag the column headers to reorder them." }), rows, label("Keep table headers visible while scrolling", sticky)]);
     if (config.configure) body.append(button("Site column defaults", siteColumnsDialog));
-    openDialog("Your columns", body, mutation(operation => writePersonalColumns([...rows.children].map(row => row.read()).filter(Boolean), sticky.checked, operation), applyPersonalColumns, true));
+    openDialog("Your columns", body, mutation(({ request }) => writePersonalColumns([...rows.children].map(row => row.read()).filter(Boolean), sticky.checked, request), applyPersonalColumns, true));
   }
   function siteColumnsDialog() {
     const choices = {
@@ -1595,22 +1684,21 @@
     const rows = el("div");
     const add = (column = {}) => {
       const field = select(choices, column.field || "title");
-      const title = input(column.label || "");
-      const width = input(column.width || "");
-      const row = el("div", { class: "vf-condition" }, [
-        field,
-        title,
-        width,
-        button("×", () => row.remove()),
-      ]);
+      const title = input(column.label || "", "text", { "aria-label": "Column label", placeholder: "Label" });
+      const width = input(column.width || "", "text", { "aria-label": "Column width", placeholder: "160px or 20%" });
+      const remove = button("×", () => row.remove());
+      field.setAttribute("aria-label", "Column field");
+      remove.setAttribute("aria-label", "Remove column");
+      const row = el("div", { class: "vf-condition" }, [field, title, width, remove]);
       row.read = () => ({
         field: field.value,
         ...(title.value ? { label: title.value } : {}),
         ...(width.value ? { width: width.value } : {}),
+        ...(column.formatter && field.value === column.field ? { formatter: column.formatter } : {}),
       });
       rows.append(row);
     };
-    state.columns.forEach(add);
+    state.availableColumns.forEach(add);
     body.append(
       el("p", {
         class: "vf-help",
@@ -1622,7 +1710,7 @@
     openDialog("Configure columns", body, mutation(({ request }) => request("configure_columns", {
         object: state.object.slug,
         columns: [...rows.children].map((row) => row.read()),
-      }), async ({ load }, columns) => { state.columns = columns; await load(); }, true));
+      }), async ({ load }, columns) => { state.availableColumns = state.columns = columns; await load(); }, true));
   }
   async function auditDialog(record) {
     const ownsDialog = beginDialog(), current = captureNavigation();
@@ -1743,6 +1831,7 @@
       schema,
       roles: config.roles,
     });
+    for (const type of ["input", "change"]) editor.element.addEventListener(type, () => editor.element.setAttribute("data-record-dirty", "true"));
     openDialog(
       slug ? "Configure object" : "Create object",
       editor.element,
