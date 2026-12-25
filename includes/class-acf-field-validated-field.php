@@ -3,6 +3,7 @@
 if ( ! defined( 'ABSPATH' ) ) { exit; }
 
 /** Delegate native ACF behavior while retaining the wrapper's stored field identity. */
+#[AllowDynamicProperties] // ACF 6.0 does not declare the description and supports properties.
 class acf_field_validated_field extends acf_field {
 	public function initialize() {
 		$this->name = 'validated_field';
@@ -27,6 +28,12 @@ class acf_field_validated_field extends acf_field {
 		add_action( 'init', array( $this, 'detect_frontend_context' ), 20 );
 		add_action( 'acf/save_post', array( 'ACF_VF_Validation', 'begin_save' ), 1 );
 		add_action( 'acf/save_post', array( 'ACF_VF_Validation', 'end_save' ), 999 );
+		add_action( 'acf/validate_save_post', array( 'ACF_VF_Validation', 'begin_pass' ), 0, 0 );
+		add_action( 'acf/validate_save_post', array( 'ACF_VF_Validation', 'end_pass' ), PHP_INT_MAX, 0 );
+		add_filter( 'acf/pre_update_value', array( $this, 'guard_write' ), PHP_INT_MAX, 4 );
+		add_filter( 'rest_dispatch_request', array( 'ACF_VF_Validation', 'begin_request' ), 9, 2 );
+		add_filter( 'rest_dispatch_request', array( 'ACF_VF_Validation', 'end_request_validation' ), 11 );
+		add_filter( 'rest_request_after_callbacks', array( 'ACF_VF_Validation', 'end_request' ), 10, 3 );
 		if ( file_exists( __DIR__ . '/class-acf-vf-rest.php' ) ) {
 			require_once __DIR__ . '/class-acf-vf-rest.php';
 			new ACF_VF_REST();
@@ -90,13 +97,14 @@ class acf_field_validated_field extends acf_field {
 	}
 
 	public function update_field( $field ) {
-		$field = ACF_VF_Validation::approve_php( $field, ACF_VF_Validation::stored_field( $field ) );
+		$stored = ACF_VF_Validation::stored_field( $field );
 		if ( isset( $field['sub_field'] ) && is_array( $field['sub_field'] ) ) {
 			$native = $this->native_field( $field );
 			$field['sub_field'] = apply_filters( 'acf/update_field/type=' . $native['type'], $native );
 			foreach ( array( 'ID', 'key', 'name', '_name', 'id', 'prefix', 'value', 'parent', '_prepare', '_valid' ) as $key ) { unset( $field['sub_field'][$key] ); }
 		}
-		return $field;
+		// Approval covers the settings ACF stores and later loads, so sign them after the native type normalizes them.
+		return ACF_VF_Validation::approve_php( $field, $stored );
 	}
 
 	public function prepare_field( $field ) {
@@ -126,20 +134,60 @@ class acf_field_validated_field extends acf_field {
 		if ( null === $value && isset( $native['default_value'] ) ) { $value = $native['default_value']; }
 		return apply_filters( 'acf/load_value/type=' . $native['type'], $value, $post_id, $native );
 	}
+	/**
+	 * Decide each outermost ACF write before it changes anything, holding the uniqueness lock until it is stored.
+	 *
+	 * Submitted fields are decided one at a time in update_value(). A value written by code is stored whole or
+	 * not at all: when a unique value in it is refused, update_field() returns false, every stored value is kept
+	 * and acf_vf/write_rejected fires.
+	 */
+	public function guard_write( $check, $value, $post_id, $field ) {
+		if ( null !== $check || ! is_array( $field ) || ! $this->contains_wrapped( $field ) || ACF_VF_Validation::in_write( $post_id, $field ) ) { return $check; }
+		$entries = null; $changed = array();
+		if ( ! ACF_VF_Validation::is_form_write( $value, $post_id, $field ) ) {
+			$entries = ACF_VF_Validation::write_entries( $value, $post_id, $field );
+			$changed = array_filter( $entries, static function ( $entry ) use ( $post_id ) { return ACF_VF_Validation::changes_unique( $entry, $post_id ); } );
+			if ( ! $changed ) { return $check; }
+		}
+		ACF_VF_Validation::begin_write( $post_id, $field, $entries );
+		try {
+			foreach ( $changed as $input => $entry ) {
+				$valid = __( 'Another unique value is being saved. Try again.', 'validated-field-for-acf' );
+				if ( ACF_VF_Validation::begin_unique_write( $post_id, $entry['field'] ) ) {
+					// Read only protects the input, not values computed by code.
+					$valid = ACF_VF_Validation::validate( true, $entry['value'], array( 'read_only' => false ) + $this->validation_field( $entry['field'] ), $input, $post_id );
+				}
+				if ( true !== $valid ) {
+					ACF_VF_Validation::reject_write( $valid, $value, $post_id, $field );
+					return false;
+				}
+			}
+			$updated = acf_update_value( $value, $post_id, $field );
+			return null === $updated ? false : $updated;
+		} finally { ACF_VF_Validation::end_write(); }
+	}
+	private function contains_wrapped( $field ) {
+		if ( ( $field['type'] ?? '' ) === $this->name ) { return true; }
+		foreach ( array_merge( array( $field ), (array) ( $field['layouts'] ?? array() ) ) as $container ) {
+			foreach ( (array) ( $container['sub_fields'] ?? array() ) as $child ) { if ( $this->contains_wrapped( $child ) ) { return true; } }
+		}
+		return false;
+	}
 	public function update_value( $value, $post_id, $field ) {
 		$native = $this->native_field( $field );
-		if ( !ACF_VF_Validation::begin_unique_write( $post_id, $field ) ) { ACF_VF_Validation::mark_unique_busy(); return acf_get_metadata( $post_id, $field['name'] ); }
-		if ( doing_action( 'acf/save_post' ) ) {
-			// Native paginated repeaters also write untouched rows from their stored snapshot.
-			$entry = ACF_VF_Validation::resolve_save_entry( $field, $value, $post_id );
-			if ( $entry ) {
-				$valid = apply_filters( 'acf/validate_value/type=' . $native['type'], true, $value, $native, $entry['input'] );
-				$valid = ACF_VF_Validation::validate( $valid, $value, $this->validation_field( $field ), $entry['input'], $post_id );
-				if ( true !== $valid ) { return $entry['previous_value']; }
-			}
-		}
-		if ( !doing_action( 'acf/save_post' ) && in_array( $field['unique'] ?? '', array( 'global', 'post_type', 'post_key', 'this_post', 'this_post_key' ), true ) ) {
-			if ( ACF_VF_Validation::validate( true, $value, $this->validation_field( $field ), '', $post_id ) !== true ) { return acf_get_metadata( $post_id, $field['name'] ); }
+		// Native paginated repeaters also write untouched rows, which have no submitted entry.
+		$entry = ACF_VF_Validation::in_form_write( $post_id, $field ) ? ACF_VF_Validation::resolve_save_entry( $field, $value, $post_id ) : null;
+		if ( $entry ) {
+			// Storage removes slashes, so a kept value is returned the way ACF receives submitted ones.
+			$kept = wp_slash( $entry['previous_value'] );
+			$submitted = wp_unslash( $value );
+			$rules = $this->validation_field( $field );
+			if ( ! ACF_VF_Validation::changes_unique( array( 'field' => $field, 'name' => $field['name'], 'value' => $submitted ), $post_id ) ) { $rules['unique'] = 'non-unique'; }
+			if ( ! ACF_VF_Validation::begin_unique_write( $post_id, $rules ) ) { ACF_VF_Validation::mark_unique_busy(); return $kept; }
+			$valid = apply_filters( 'acf/validate_value/type=' . $native['type'], true, $value, $native, $entry['input'] );
+			$valid = ACF_VF_Validation::validate( $valid, $submitted, $rules, $entry['input'], $post_id );
+			// A read-only input may display its value differently, so the stored form is kept.
+			if ( true !== $valid || ( null !== $kept && ACF_VF_Validation::is_true( $field['read_only'] ?? false ) ) ) { return $kept; }
 		}
 		return apply_filters( 'acf/update_value/type=' . $native['type'], $value, $post_id, $native );
 	}
@@ -159,7 +207,9 @@ class acf_field_validated_field extends acf_field {
 		if ( true !== $valid ) { return $valid; }
 		$native = $this->native_field( $field );
 		$valid = apply_filters( 'acf/validate_value/type=' . $native['type'], $valid, $value, $native, $input );
-		return ACF_VF_Validation::validate( $valid, $value, $this->validation_field( $field ), $input );
+		$valid = ACF_VF_Validation::validate( $valid, $value, $this->validation_field( $field ), $input );
+		if ( acf_get_form_data( 'vf_rest_validation' ) ) { ACF_VF_Validation::remember_request(); }
+		return $valid;
 	}
 	private function validation_field( $field ) {
 		if ( acf_get_form_data( 'vf_rest_validation' ) ) { return $field; }
@@ -198,7 +248,7 @@ class acf_field_validated_field extends acf_field {
 		}
 		unset( $types );
 		acf_render_field_setting( $field, array( 'label' => __( 'Input type', 'validated-field-for-acf' ), 'type' => 'select', 'name' => 'sub_field_type', 'value' => $field['sub_field']['type'] ?? 'text', 'choices' => $choices, 'wrapper' => array( 'class' => 'vf-type-setting' ) ) );
-		echo '<div class="vf-native-settings" data-prefix="' . esc_attr( $field['prefix'] ) . '" data-key="' . esc_attr( $field['key'] ) . '">';
+		echo '<div class="vf-native-settings">';
 		$this->render_native_settings( $field );
 		echo '</div>';
 	}

@@ -51,6 +51,9 @@
                 "?" == c ? (len--, partialPosition = i) : defs[c] ? (tests.push(new RegExp(defs[c])), 
                 null === firstNonMaskPos && (firstNonMaskPos = tests.length - 1), partialPosition > i && (lastRequiredNonMaskPos = tests.length - 1)) : tests.push(null);
             }), this.trigger("unmask").each(function() {
+                function isUnedited() {
+                    return null !== unfit && input.val() === unfit;
+                }
                 function tryFireCompleted() {
                     if (settings.completed) {
                         for (var i = firstNonMaskPos; lastRequiredNonMaskPos >= i; i++) if (tests[i] && buffer[i] === getPlaceholder(i)) return;
@@ -86,6 +89,7 @@
                     }
                 }
                 function androidInputEvent() {
+                    if (isUnedited()) return;
                     var curVal = input.val(), pos = input.caret();
                     if (oldVal && oldVal.length && oldVal.length > curVal.length) {
                         for (checkVal(!0); pos.begin > 0 && !tests[pos.begin - 1]; ) pos.begin--;
@@ -98,10 +102,11 @@
                     tryFireCompleted();
                 }
                 function blurEvent() {
+                    if (isUnedited()) return;
                     checkVal(), input.val() != focusText && input.change();
                 }
                 function keydownEvent(e) {
-                    if (!input.prop("readonly")) {
+                    if (!input.prop("readonly") && !isUnedited()) {
                         var pos, begin, end, k = e.which || e.keyCode;
                         oldVal = input.val(), 8 === k || 46 === k || iPhone && 127 === k ? (pos = input.caret(), 
                         begin = pos.begin, end = pos.end, end - begin === 0 && (begin = 46 !== k ? seekPrev(begin) : end = seekNext(begin - 1), 
@@ -111,7 +116,7 @@
                     }
                 }
                 function keypressEvent(e) {
-                    if (!input.prop("readonly")) {
+                    if (!input.prop("readonly") && !isUnedited()) {
                         var p, c, next, k = e.which || e.keyCode, pos = input.caret();
                         if (!(e.ctrlKey || e.altKey || e.metaKey || 32 > k) && k && 13 !== k) {
                             if (pos.end - pos.begin !== 0 && (clearBuffer(pos.begin, pos.end), shiftL(pos.begin, pos.end - 1)), 
@@ -154,7 +159,7 @@
                 }
                 var input = $(this), buffer = $.map(mask.split(""), function(c, i) {
                     return "?" != c ? defs[c] ? getPlaceholder(i) : c : void 0;
-                }), defaultBuffer = buffer.join(""), focusText = input.val();
+                }), defaultBuffer = buffer.join(""), focusText = input.val(), unfit = null;
                 input.data($.mask.dataName, function() {
                     return $.map(buffer, function(c, i) {
                         return tests[i] && c != getPlaceholder(i) ? c : null;
@@ -162,7 +167,7 @@
                 }), input.one("unmask", function() {
                     input.off(".mask").removeData($.mask.dataName);
                 }).on("focus.mask", function() {
-                    if (!input.prop("readonly")) {
+                    if (!input.prop("readonly") && !isUnedited()) {
                         clearTimeout(caretTimeoutId);
                         var pos;
                         focusText = input.val(), pos = checkVal(), caretTimeoutId = setTimeout(function() {
@@ -171,11 +176,14 @@
                     }
                 }).on("blur.mask", blurEvent).on("keydown.mask", keydownEvent).on("keypress.mask", keypressEvent).on("input.mask paste.mask", function() {
                     input.prop("readonly") || setTimeout(function() {
+                        if (isUnedited()) return;
                         var pos = checkVal(!0);
                         input.caret(pos), tryFireCompleted();
                     }, 0);
                 }), chrome && android && input.off("input.mask").on("input.mask", androidInputEvent), 
                 checkVal();
+                // Validated Field: a stored value the mask cannot represent is kept until someone edits it.
+                if (input.val() !== focusText && input.data($.mask.dataName)() !== focusText) input.val(unfit = focusText);
             });
         }
     });

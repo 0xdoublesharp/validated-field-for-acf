@@ -155,7 +155,7 @@ The development build retains the original `validated_field` type, saved setting
 
 PHP validation rules execute trusted administrator code. Ordinary ACF field uniqueness is application-level validation, not a database unique constraint. Managed application records use transactional unique claims and version checks.
 
-ACF forms and supported REST writes receive validation checks. Direct `update_field()` calls remain low-level APIs; custom writers must validate explicitly. Use the Records service for managed application records.
+ACF forms and supported REST writes receive validation checks. Direct `update_field()` calls are checked only for unique values: a refused call returns `false`, keeps every stored value and fires `acf_vf/write_rejected`. Custom writers must validate other rules explicitly. Use the Records service for managed application records.
 
 The current ACF 6+ adapter is [`includes/class-acf-field-validated-field.php`](includes/class-acf-field-validated-field.php). Git checkouts may contain dormant legacy assets; release archives use reviewed packaging manifests.
 

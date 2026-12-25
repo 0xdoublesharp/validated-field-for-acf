@@ -8,20 +8,27 @@ require_once __DIR__ . '/WorkBudget.php';
 final class Unique {
     private static function empty_component($value): bool { return $value === null || $value === '' || $value === []; }
 
-    private static function normalize($value, array $field) {
+    /** PHP prints floats with 14 significant digits; longer numbers keep their own decimal form instead of colliding. */
+    private static function number($value): string {
+        $text = is_float($value) ? (string) json_encode($value) : trim((string) $value);
+        if (!preg_match('/^([+-]?)0*(\d*)(?:\.(\d*?)0*)?$/D', $text, $part) || strlen(ltrim($part[2] . ($part[3] ?? ''), '0')) <= 14) { return (string) (0 + $value); }
+        return ($part[1] === '-' ? '-' : '') . ($part[2] === '' ? '0' : $part[2]) . (($part[3] ?? '') === '' ? '' : '.' . $part[3]);
+    }
+
+    private static function normalize($value, array $field, bool $rounded = false) {
         if (($field['type'] ?? '') === 'validated_field') { $field = array_replace($field, ['type' => 'text'], $field['sub_field'] ?? []); }
         if (($field['type'] ?? '') === 'email' && is_string($value)) { return strtolower(trim($value)); }
         if (($field['type'] ?? '') === 'true_false') { return $value ? '1' : '0'; }
-        if (in_array($field['type'] ?? '', ['number', 'range', 'user', 'post_object', 'image', 'file'], true) && is_numeric($value)) { return (string) (0 + $value); }
+        if (in_array($field['type'] ?? '', ['number', 'range', 'user', 'post_object', 'image', 'file'], true) && is_numeric($value)) { return $rounded ? (string) (0 + $value) : self::number($value); }
         return is_scalar($value) ? (string) $value : $value;
     }
 
-    private static function keys(string $object, array $values, ?array $definition = null): array {
+    private static function keys(string $object, array $values, ?array $definition = null, bool $rounded = false): array {
         $definition = $definition ?? Schema::object($object);
         $keys = []; $definitions = $definition['fields'];
         foreach ($definitions as $name => $field) {
             if (empty($field['unique']) || !array_key_exists($name, $values) || self::empty_component($values[$name]) || ($field['type'] ?? '') === 'validated_field') { continue; }
-            $value = self::normalize($values[$name], $field);
+            $value = self::normalize($values[$name], $field, $rounded);
             // Preserve existing single-field claim identities.
             $keys[hash('sha256', $object . "\0" . $name . "\0" . wp_json_encode($value))] = $name;
         }
@@ -29,7 +36,7 @@ final class Unique {
             $tuple = [];
             foreach ($constraint['fields'] as $name) {
                 if (!array_key_exists($name, $values) || self::empty_component($values[$name])) { continue 2; }
-                $value = self::normalize($values[$name], $definitions[$name]);
+                $value = self::normalize($values[$name], $definitions[$name], $rounded);
                 if (self::empty_component($value)) { continue 2; }
                 $tuple[] = [$name, $value];
             }
@@ -61,6 +68,16 @@ final class Unique {
         $ids = $indexed ? [] : $wpdb->get_col($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE post_type = %s AND post_status NOT IN ('trash','auto-draft') AND ID <> %d ORDER BY ID LIMIT 10001", $object, $id));
         if ($wpdb->last_error) { return self::storage_error(); }
         if (count($ids) > 10000) { return WorkBudget::error(); }
+        // Long numbers claimed before number() kept them apart are stored rounded; the owner's own value decides.
+        foreach (array_diff_key(self::keys($object, $values, $definition, true), $keys) as $hash => $name) {
+            // phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared -- Only a fixed site table name is interpolated; any data values are prepared.
+            $owner = (int) $wpdb->get_var($wpdb->prepare('SELECT record_id FROM ' . self::table() . ' WHERE key_hash = %s', $hash));
+            if ($wpdb->last_error) { return self::storage_error(); }
+            if (!$owner || $owner === $id) { continue; }
+            Records::flush_cache($owner); $existing = [];
+            foreach (self::components($object, $name) as $component) { $existing[$component] = get_field(Schema::fields($object)[$component]['key'], $owner, false); }
+            if (array_intersect_key(self::keys($object, $existing, $definition), $keys)) { return self::duplicate($object, $name, $id); }
+        }
         foreach ($keys as $hash => $name) {
             // phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared -- Only a fixed site table name is interpolated; any data values are prepared.
             $owner = $wpdb->get_var($wpdb->prepare('SELECT record_id FROM ' . self::table() . ' WHERE key_hash = %s', $hash));

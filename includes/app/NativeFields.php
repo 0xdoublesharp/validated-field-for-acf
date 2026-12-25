@@ -176,7 +176,11 @@ class NativeFields {
         $post_id=class_exists('ACF_VF_Validation') ? \ACF_VF_Validation::context() : 0;
         $entries=class_exists('ACF_VF_Validation') ? \ACF_VF_Validation::submitted_entries(null,$post_id) : array();
         $original=$field['name'];
-        if (isset($entries[$input])) { $field['name']=$entries[$input]['name']; }
+        if (isset($entries[$input])) {
+            $field['name']=$entries[$input]['name'];
+            // ACF validates the slashed request; stored and submitted values are compared without slashes.
+            if (($entries[$input]['raw'] ?? null)===$value) { $value=$entries[$input]['value']; }
+        }
         list($values,$definitions,$before)=self::form_values($post_id,$field,$value);
         $previous=$before[$field['name']] ?? ($field['default_value'] ?? null);
         if (isset($entries[$input]) && $entries[$input]['previous_name']!==$field['name']) { $previous=acf_get_metadata($post_id,$entries[$input]['previous_name']); }

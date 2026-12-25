@@ -52,9 +52,10 @@
         var previous = $panel.data('vfRequest');
         if (previous) previous.abort();
         $select.prop('disabled', true);
+        // ACF renames inputs when it duplicates or saves a field, so read its current name and key.
         var request = $.post(acf.get('ajaxurl'), {
             action: 'acf_vf_sub_settings', nonce: acfVfSettings.nonce,
-            type: $select.val(), key: $panel.attr('data-key'), prefix: $panel.attr('data-prefix')
+            type: $select.val(), key: $field.attr('data-key'), prefix: $select.attr('name').replace(/\[sub_field_type\]$/, '')
         }).done(function (response) {
             if (!response.success) return;
             acf.doAction('remove', $panel);
@@ -66,7 +67,8 @@
         $panel.data('vfRequest', request);
     });
     if (window.acf) {
-        acf.addAction('ready append', initialize);
+        acf.addAction('ready', initialize);
+        acf.addAction('append', initialize);
         acf.addAction('open_field', initialize);
         acf.addAction('before_duplicate', function ($field) {
             $field.find('.vf-rule-setting textarea').each(removeEditor);

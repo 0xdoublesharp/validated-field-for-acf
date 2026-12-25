@@ -94,12 +94,14 @@ final class Records {
             if (is_wp_error($claims)) { Storage::rollback(); return self::error('derived_unique', 'Derived field uniqueness validation failed.', 422); }
             Storage::touch($id);
             global $wpdb;
+            $legacy = class_exists('ACF_VF_Validation');
+            if ($legacy) { \ACF_VF_Validation::take_unique_busy(); }
             NativeFields::begin_record_write($object, $id, $values);
             try {
                 foreach ($changes as $field_name => $value) {
                     $field = $definitions[$field_name]; $wpdb->last_error = '';
-                    self::native_write($id, $object, static function () use ($field, $value, $id) { return update_field($field['key'], self::native_value($value, $field), $id); });
-                    if ($wpdb->last_error) { throw new \RuntimeException('Derived persistence failed.'); }
+                    self::native_write($id, $object, static function () use ($field, $value, $id) { return update_field($field['key'], wp_slash(self::native_value($value, $field)), $id); });
+                    if ($wpdb->last_error || ($legacy && \ACF_VF_Validation::take_unique_busy())) { throw new \RuntimeException('Derived persistence failed.'); }
                 }
             } finally { NativeFields::end_record_write(); }
             $version = $before['version'] + 1;
@@ -260,7 +262,7 @@ final class Records {
         if (in_array($status, ['private', 'publish'], true) && !current_user_can($type->cap->publish_posts)) { return self::error('forbidden', 'Publishing this record is not permitted.', 403); }
         $transaction = Storage::begin();
         if (is_wp_error($transaction)) { return $transaction; }
-        $committed = false;
+        $committed = false; $legacy = false; $legacy_locks = [];
         try {
             $requirements = Requirements::assert_operation($id ? 'update' : 'create', $object, $id, $context);
             if (is_wp_error($requirements)) { Storage::rollback(); return $requirements; }
@@ -315,20 +317,20 @@ final class Records {
             global $wpdb;
             $native_context = class_exists(NativeFields::class) && is_callable([NativeFields::class, 'begin_record_write']);
             if ($native_context) { NativeFields::begin_record_write($object, $id, $values); }
-            // Legacy uniqueness locks taken by these writes are released here, not at host teardown.
+            // Held until the transaction ends, so another connection cannot validate against values it cannot see yet.
             $legacy = class_exists('ACF_VF_Validation') && is_callable(['ACF_VF_Validation', 'unique_lock_names']);
             $legacy_locks = $legacy ? \ACF_VF_Validation::unique_lock_names() : [];
             if ($legacy) { \ACF_VF_Validation::take_unique_busy(); }
             try {
             foreach (Schema::fields($object) as $name => $field) {
+                if ($legacy && ($field['type'] ?? '') === 'validated_field' && !\ACF_VF_Validation::begin_unique_write($id, $field)) { Storage::rollback(); return self::error('record_busy', 'A unique value is being changed; retry the request.', 409); }
                 $wpdb->last_error = '';
-                self::native_write($id, $object, static function () use ($field, $values, $name, $id) { return update_field($field['key'], self::native_value($values[$name] ?? null, $field), $id); });
+                self::native_write($id, $object, static function () use ($field, $values, $name, $id) { return update_field($field['key'], wp_slash(self::native_value($values[$name] ?? null, $field)), $id); });
                 if ($wpdb->last_error) { Storage::rollback(); return self::error('field_write', 'A field could not be saved.', 500); }
             }
             if ($legacy && \ACF_VF_Validation::take_unique_busy()) { Storage::rollback(); return self::error('record_busy', 'A unique value is being changed; retry the request.', 409); }
             } finally {
                 if ($native_context) { NativeFields::end_record_write(); }
-                if ($legacy) { \ACF_VF_Validation::release_unique_locks_except($legacy_locks); }
             }
             $version = ($before['version'] ?? 0) + 1;
             $version_saved = self::native_write($id, $object, static function () use ($id, $version) { return update_post_meta($id, '_vf_app_version', $version); });
@@ -358,7 +360,7 @@ final class Records {
             if (WorkBudget::exhausted()) { return WorkBudget::error(); }
             // Never include field values, SQL, stack traces or third-party exception text.
             return self::error('record_exception', 'The record operation failed.', 500);
-        }
+        } finally { if ($legacy) { \ACF_VF_Validation::release_unique_locks_except($legacy_locks); } }
     }
 
     /**
@@ -417,15 +419,17 @@ final class Records {
         $post_state = $_POST; $request_state = $_REQUEST;
         $form_state = acf_get_form_data('post_id');
         $vf_form_state = acf_get_form_data('vf_post_id');
+        $type_state = acf_get_form_data('post_type');
         $validation_state = acf()->validation->errors;
         try {
             $submitted = [];
             foreach ($definitions as $name => $field) { $submitted[$field['key']] = self::native_value($values[$name] ?? null, $field); }
-            $_POST = ['acf' => $submitted, '_acf_post_id' => $id, 'post_ID' => $id, 'post_status' => $status];
+            $_POST = ['acf' => wp_slash($submitted), '_acf_post_id' => $id, 'post_ID' => $id, 'post_status' => $status];
             // phpcs:ignore WordPress.Security.NonceVerification.Missing -- This is the synthetic ACF request just built from the validated record.
             $_REQUEST = $_POST;
             acf_set_form_data('post_id', $id);
             acf_set_form_data('vf_post_id', $id);
+            acf_set_form_data('post_type', $object);
             acf_reset_validation_errors();
             foreach ($definitions as $name => $field) {
                 $value = $values[$name] ?? null;
@@ -444,6 +448,7 @@ final class Records {
             $_POST = $post_state; $_REQUEST = $request_state;
             acf_set_form_data('post_id', $form_state);
             acf_set_form_data('vf_post_id', $vf_form_state);
+            acf_set_form_data('post_type', $type_state);
             acf()->validation->errors = $validation_state;
         }
         $errors = apply_filters('acf_vf/app/validate_fields', $errors, $object, $values, $id, $context);
