@@ -3,7 +3,6 @@ namespace ACF_VF\App;
 defined('ABSPATH') || exit;
 
 final class Permissions {
-    private static $dependencies = [];
     private static $native_depth = 0;
     public static function checking_native(): bool { return self::$native_depth > 0; }
     public static function can(string $action, string $object, int $id = 0, ?string $field = null, ?int $user_id = null): bool {
@@ -32,15 +31,17 @@ final class Permissions {
         if ($id && !self::scope($rule, $post, $user_id)) { return false; }
         // Read scope remains a prerequisite for operations on existing records.
         if ($id && $action !== 'read' && !self::can('read', $object, $id, null, $user_id)) { return false; }
-        if ($field !== null) {
-            $definition = $schema['fields'][$field] ?? null;
-            if (!$definition) { return false; }
-            if (in_array($action, ['read','export'], true) && (!empty($definition['formula']) || !empty($definition['rollup'])) && !ComputedAccess::can_read($object,$id,$field,$user_id)) { return false; }
-            $key = in_array($action, ['read', 'export'], true) ? 'read_roles' : 'write_roles';
-            if (array_key_exists($key, $definition) && !array_intersect($user->roles, $definition[$key])) { return false; }
-            if ($key === 'write_roles' && !self::can('read', $object, $id, $field, $user_id)) { return false; }
-        }
-        return true;
+        return $field === null || self::field($action, $object, $schema['fields'][$field] ?? null, $id, $field, $user);
+    }
+
+    /** Field-level rules only; the caller has already allowed the action on the object or record. */
+    private static function field(string $action, string $object, ?array $definition, int $id, string $field, \WP_User $user): bool {
+        if (!$definition) { return false; }
+        $reading = in_array($action, ['read', 'export'], true);
+        if ($reading && (!empty($definition['formula']) || !empty($definition['rollup'])) && !ComputedAccess::can_read($object, $id, $field, $user->ID)) { return false; }
+        $key = $reading ? 'read_roles' : 'write_roles';
+        if (array_key_exists($key, $definition) && !array_intersect($user->roles, $definition[$key])) { return false; }
+        return $reading || self::can('read', $object, $id, $field, $user->ID);
     }
 
     public static function can_propose(string $action, string $object, array $values, int $id = 0, ?int $user_id = null): bool {
@@ -72,9 +73,12 @@ final class Permissions {
     }
 
     public static function readable_fields(string $object, int $id, array $values): array {
+        // Record access is the same for every field, so check it once per projection.
+        if (!$values || !self::can('read', $object, $id)) { return []; }
+        $user = get_userdata(get_current_user_id()); $fields = Schema::fields($object);
         foreach ($values as $name => $value) {
-            if (!self::can('read', $object, $id, $name) || ($id && !ComputedAccess::matches($object, $id, $name, $value))) { unset($values[$name]); continue; }
-            $definition = Schema::fields($object)[$name] ?? [];
+            $definition = $fields[$name] ?? null;
+            if (!self::field('read', $object, $definition, $id, (string) $name, $user) || ($id && !ComputedAccess::matches($object, $id, $name, $value))) { unset($values[$name]); continue; }
             $relationship = $definition['relationship'] ?? null;
             if (!$relationship) {
                 // Native reference leaves, including nested rows and media, keep only targets the

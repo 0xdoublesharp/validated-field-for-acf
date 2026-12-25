@@ -76,7 +76,7 @@ final class Records {
                 }
                 if (!$allowed || !isset($definitions[$field_name])) { Storage::rollback(); return self::error('derived_fields', 'Derived calculator proposed an undeclared field.', 422); }
                 $existing = $before['fields'][$field_name] ?? null;
-                if (($value === null && ($existing === null || $existing === '')) || (is_numeric($value) && is_numeric($existing) && (float)$value === (float)$existing) || $existing === $value) { continue; }
+                if (Rules::stored_equal($value, $existing, $definitions[$field_name])) { continue; }
                 $changes[$field_name] = $value;
             }
             if (!$changes) {
@@ -195,13 +195,24 @@ final class Records {
 
     public static function flush_cache(int $id): void {
         // Reconcile earlier external persistence before native_write can own this ID.
-        if (class_exists(NativeTables::class)) { NativeTables::observe($id); }
-        clean_post_cache($id);
+        if (class_exists(NativeTables::class)) { NativeTables::refresh($id); } else { clean_post_cache($id); }
         wp_cache_delete($id, 'post_meta');
-        if (function_exists('acf_get_store')) {
-            $store = acf_get_store('values');
-            foreach (array_keys($store->get()) as $key) { if (strpos((string) $key, $id . ':') === 0) { $store->remove($key); } }
-        }
+        self::forget_values([$id]);
+    }
+
+    /** ACF keeps loaded values for the whole request, even after the metadata itself changes. */
+    public static function forget_values(array $ids): void {
+        if (!function_exists('acf_get_store')) { return; }
+        $ids = array_fill_keys(array_map('intval', $ids), true); $store = acf_get_store('values');
+        // Keys start with the post ID; other storage uses prefixes such as "user_1:" that cast to 0.
+        foreach (array_keys($store->get()) as $key) { $id = (int) $key; if ($id && isset($ids[$id])) { $store->remove($key); } }
+    }
+
+    /** Read the current metadata of many records at once, for services that own their authorization. */
+    public static function reload_values(array $ids): void {
+        foreach ($ids as $id) { wp_cache_delete((int) $id, 'post_meta'); }
+        update_meta_cache('post', $ids);
+        self::forget_values($ids);
     }
 
     /** Stored public-shaped value of one field, before any reader projection. Authorize first. */
@@ -283,7 +294,7 @@ final class Records {
                 Storage::rollback();
                 return $preview;
             }
-            if ($before && $values === $before['fields'] && ($payload['title'] ?? $before['title']) === $before['title'] && $status === $before['status']) {
+            if ($before && self::same_fields($object, $values, $before['fields']) && ($payload['title'] ?? $before['title']) === $before['title'] && $status === $before['status']) {
                 if (Extensions::has('calculations.formula')) {
                     $names = array_keys(array_filter(Schema::fields($object), static function ($field) { return !empty($field['formula']) && empty($field['rollup']); }));
                     self::remember_computed($id, $object, $before['fields'], $names);
@@ -325,6 +336,11 @@ final class Records {
             $unique_saved = Unique::finish($object, $claims, $id);
             if (is_wp_error($unique_saved)) { Storage::rollback(); return $unique_saved; }
             $record = self::raw($id);
+            if (!$before && Extensions::has('calculations.rollup')) {
+                // Nothing can refer to a record before it exists, so its rollups have no contributors.
+                $rollups = array_keys(array_filter(Schema::fields($object), static function ($field) { return !empty($field['rollup']); }));
+                self::remember_computed($id, $object, $record['fields'], $rollups, array_fill_keys($rollups, []));
+            }
             if (Extensions::has('calculations.formula')) {
                 $formulas = array_keys(array_filter(Schema::fields($object), static function ($field) { return !empty($field['formula']) && empty($field['rollup']); }));
                 self::remember_computed($id, $object, $record['fields'], $formulas);
@@ -363,6 +379,12 @@ final class Records {
         if (!is_array($values)) { return self::error('prepare_fields', 'A field preparation handler failed.', 500); }
         Storage::install();
         return self::validate_proposed($object, $values, $id, $context, $id ? get_post_status($id) : 'private');
+    }
+
+    /** Equivalent values would only add a version and repeat automations. */
+    private static function same_fields(string $object, array $values, array $stored): bool {
+        foreach (Schema::fields($object) as $name => $field) { if (!Rules::stored_equal($values[$name] ?? null, $stored[$name] ?? null, $field)) { return false; } }
+        return true;
     }
 
     private static function defaults(string $object): array {
@@ -408,7 +430,7 @@ final class Records {
             foreach ($definitions as $name => $field) {
                 $value = $values[$name] ?? null;
                 $native_field = acf_get_field($field['key']) ?: $field;
-                if (!empty($field['required']) && ($value === null || $value === '' || $value === false || $value === [])) { $errors[] = ['field' => $name, 'code' => 'required', 'message' => 'A value is required.']; }
+                if (!empty($field['required']) && empty($field['formula']) && empty($field['rollup']) && (Rules::empty_value($value) || BusinessFields::blank($value, $field))) { $errors[] = ['field' => $name, 'code' => 'required', 'message' => 'A value is required.']; }
                 $shape = self::shape($value, $native_field);
                 if ($shape !== true) { $errors[] = ['field' => $name, 'code' => 'field_type', 'message' => $shape]; continue; }
                 acf_validate_value($submitted[$field['key']], $native_field, 'acf[' . $field['key'] . ']');

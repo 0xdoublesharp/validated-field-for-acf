@@ -106,7 +106,7 @@ final class Admin {
                 return ['objects' => self::editor_objects(), 'metadata' => apply_filters('acf_vf/app/editor_metadata', $metadata)];
             case 'save_object':
                 $saved = Schema::save_object($data['definition'] ?? []);
-                return is_wp_error($saved) ? $saved : Migrations::without_secrets($saved);
+                return is_wp_error($saved) ? $saved : self::editor_definition(Migrations::without_secrets($saved));
             case 'query':
                 $result = Query::workspace_page($object, $data['query'] ?? []);
                 if (is_wp_error($result)) { return $result; }
@@ -175,9 +175,15 @@ final class Admin {
             foreach ($definition['automation'] ?? [] as $key => $trigger) {
                 if (is_array($trigger) && is_array($trigger['actions'] ?? null)) { $definition['automation'][$key]['actions'] = $redact($trigger['actions']); }
             }
+            $definition = self::editor_definition($definition);
         }
         unset($definition);
         return $objects;
+    }
+
+    private static function editor_definition(array $definition): array {
+        $definition['fields'] = array_map([Schema::class, 'with_choice_order'], $definition['fields'] ?? []);
+        return $definition;
     }
 
     private static function error(string $code, string $message, int $status = 400): \WP_Error {
@@ -258,6 +264,7 @@ final class Admin {
             $field['mask_autoclear'] = \ACF_VF_Validation::is_true($field['mask_autoclear'] ?? true);
         }
         $metadata = array_intersect_key($field, array_flip(['name', 'label', 'type', 'field_type', 'required', 'choices', 'readonly', 'multiple', 'min', 'max', 'step', 'instructions', 'default_value', 'mask', 'mask_autoclear', 'mask_placeholder']));
+        $metadata += array_intersect_key(Schema::with_choice_order(['choices' => $metadata['choices'] ?? []]), ['choice_order' => true]);
         foreach ($field['sub_fields'] ?? [] as $child) { $metadata['sub_fields'][] = self::field_metadata($child, $depth + 1); }
         foreach ($field['layouts'] ?? [] as $layout) {
             $item = array_intersect_key($layout, array_flip(['name', 'label']));

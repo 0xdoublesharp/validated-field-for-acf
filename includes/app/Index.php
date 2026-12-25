@@ -154,8 +154,11 @@ final class Index {
         if ($result === false) { throw new \RuntimeException('Index persistence failed.'); }
     }
 
-    /** Null means use the authoritative scan. IDs are an indexed candidate superset. */
-    public static function candidates(string $object, array $filters, array $types, int $limit, array $used = [], ?array $statuses = null, ?callable $consume_work = null) {
+    /**
+     * Null means use the authoritative scan. IDs are an indexed candidate superset that Query reads,
+     * authorizes and counts against its own limits, so candidates are never read twice.
+     */
+    public static function candidates(string $object, array $filters, array $types, ?array $statuses, callable $consume_work) {
         if (!$filters || !self::state($object)['complete']) { return null; }
         global $wpdb;
         $clauses = []; $joins = []; $n = 0;
@@ -176,23 +179,16 @@ final class Index {
         if (is_wp_error($statuses)) { return $statuses; }
         $status_sql=$wpdb->prepare(implode(',',array_fill(0,count($statuses),'%s')),$statuses);
         $base = 'SELECT vfi0.record_id FROM ' . Storage::table('index') . ' vfi0 JOIN ' . $wpdb->posts . " vfp ON vfp.ID=vfi0.record_id AND vfp.post_type=vfi0.object_key AND vfp.post_status IN ($status_sql) " . implode(' ', $joins) . ' WHERE ' . $wpdb->prepare('vfi0.object_key=%s', $object) . ' AND ' . implode(' AND ', $clauses);
-        $ids = []; $cursor = 0; $work=0;
-        $work_limit=max(1,min(10000,(int)apply_filters('acf_vf/app/query_work_limit',10000,$object)));
+        $ids = []; $cursor = 0;
+        $exhausted = static function (): \WP_Error { return new \WP_Error('query_work_capacity', 'This query exceeds the execution work limit. Narrow the query.', ['status' => 413]); };
         do {
+            if (!$consume_work()) { return $exhausted(); }
             // phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared -- Fixed identifiers and prepared clauses form the base; the cursor is a prepared integer.
             $batch = $wpdb->get_col($base . $wpdb->prepare(' AND vfi0.record_id>%d ORDER BY vfi0.record_id ASC LIMIT 200', $cursor));
             if ($wpdb->last_error) { return self::error(); }
-            foreach ($batch as $id) {
-                $cursor = (int) $id;
-                if ($consume_work?!$consume_work():++$work>$work_limit) { return new \WP_Error('query_work_capacity','This query exceeds the execution work limit. Narrow the query.',['status'=>413]); }
-                $record = Records::read($cursor);
-                if (is_wp_error($record)) { continue; }
-                foreach (array_unique(array_merge($used, array_column($filters, 'field'))) as $name) {
-                    if (isset(Schema::fields($object)[$name]) && !array_key_exists($name, $record['fields'])) { continue 2; }
-                }
-                $ids[] = $cursor;
-                if (count($ids) > $limit) { return new \WP_Error('query_capacity', 'This query exceeds the configured processing limit.', ['status' => 413]); }
-            }
+            foreach ($batch as $id) { $ids[] = $cursor = (int) $id; }
+            // Query never examines more rows than this, so collecting further IDs cannot succeed.
+            if (count($ids) > Query::MAX_WORK) { return $exhausted(); }
         } while (count($batch) === 200);
         if (!self::state($object)['complete']) { return null; }
         return $ids;

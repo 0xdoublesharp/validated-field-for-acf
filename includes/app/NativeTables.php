@@ -15,6 +15,13 @@ final class NativeTables {
     private const OBSERVATION = "_vf_native_observation";
     private const PENDING = "_vf_native_pending_";
     private static $bulk_meta = [];
+    /** @var array{0:string,1:array}|null Stored option text and the configuration decoded from it. */
+    private static ?array $decoded = null;
+    /** @var array<string,array{0:array,1:array}> Inputs and resulting definition by post type. */
+    private static array $definitions = [];
+    /** @var array{0:array,1:array}|null ACF state and the field groups resolved from it, by post type. */
+    private static ?array $groups = null;
+    private static int $settled = 0;
     public static function boot(): void {
         foreach (array_keys(self::stored()) as $object) { self::register_hooks((string)$object); }
         add_action('registered_post_type',[self::class,'register_hooks'],50);
@@ -43,7 +50,14 @@ final class NativeTables {
             wp_safe_redirect(add_query_arg(['page'=>'acf-validated-field','object'=>$object],admin_url('options-general.php')).'#vf-wordpress-tables'); exit;
         });
     }
-    private static function stored(): array { $value=get_option('acf_vf_native_tables',[]); return is_array($value)?$value:[]; }
+    private static function stored(): array {
+        $text=Storage::option_text('acf_vf_native_tables');
+        if ($text!==null && self::$decoded && self::$decoded[0]===$text) { return self::$decoded[1]; }
+        $value=get_option('acf_vf_native_tables',[]);
+        $value=is_array($value)?$value:[];
+        self::$decoded=$text===null?null:[$text,$value];
+        return $value;
+    }
     public static function enabled(string $object): bool { return isset(self::stored()[$object]) && !isset(Schema::objects()[$object]); }
     public static function objects(): array {
         $result=[];
@@ -54,23 +68,48 @@ final class NativeTables {
         if (!self::enabled($object) || !function_exists('acf_get_field')) { return null; }
         $type=get_post_type_object($object); $config=self::stored()[$object];
         if (!$type || !is_array($config) || !is_array($config['fields']??null)) { return null; }
-        $fields=[];
+        // ACF returns stored fields and groups unchanged until they are edited, so an unchanged
+        // selection reuses its definition instead of matching and hashing every field again.
+        $resolved=[];
         foreach ($config['fields'] as $key) {
-            if (!is_string($key)) { return null; }
-            $field=acf_get_field($key);
-            if (!$field || !self::applicable($field,$object) || !is_string($field['name']??null) || !self::field_name($field['name']) || isset($fields[$field['name']])) { return null; }
+            $field=is_string($key)?acf_get_field($key):false;
+            if (!$field) { return null; }
+            $resolved[]=$field;
+        }
+        $groups=$resolved?self::groups($object):[];
+        $inputs=[$config,$resolved,$groups,$type->labels->name,$type->labels->singular_name,(bool)$type->public];
+        if (isset(self::$definitions[$object]) && self::$definitions[$object][0]===$inputs) { return self::$definitions[$object][1]; }
+        $fields=[];
+        foreach ($resolved as $field) {
+            if (!self::applicable($field,$object,$groups) || !is_string($field['name']??null) || !self::field_name($field['name']) || isset($fields[$field['name']])) { return null; }
             $fields[$field['name']]=$field;
         }
         $definition=['slug'=>$object,'label'=>$type->labels->name,'singular'=>$type->labels->singular_name,'fields'=>$fields,'native_table'=>true,'existing'=>true,'public'=>(bool)$type->public,'access'=>[],'rules'=>[],'relationships'=>[],'automation'=>[],'layout'=>[],'record_types'=>[]];
         if (($config['allow_unique_probe']??false)===true) { $definition['allow_unique_probe']=true; }
         $definition['_revision']=hash('sha256',(string)wp_json_encode(['observed-state-v1',$config,$fields]));
+        self::$definitions[$object]=[$inputs,$definition];
         return $definition;
     }
-    private static function applicable(array $field,string $object): bool {
+    /** Field groups matching a post type, resolved again whenever ACF's own group state changes. */
+    private static function groups(string $object): array {
+        $state=self::group_state();
+        if ($state['ids']!==false && self::$groups && self::$groups[0]===$state && isset(self::$groups[1][$object])) { return self::$groups[1][$object]; }
+        $groups=acf_get_field_groups(['post_type'=>$object]);
+        // Resolving may itself fill ACF's stores, so remember the state it left behind.
+        $state=self::group_state();
+        $known=self::$groups && self::$groups[0]===$state?self::$groups[1]:[];
+        self::$groups=[$state,[$object=>$groups]+$known];
+        return $groups;
+    }
+    private static function group_state(): array {
+        $key=acf_cache_key('acf_get_field_group_posts');
+        return ['request'=>WorkBudget::request_id(),'site'=>get_current_blog_id(),'user'=>get_current_user_id(),'key'=>$key,'ids'=>wp_cache_get($key,'acf'),'local'=>acf_get_local_store('groups')->get(),'loaded'=>acf_get_store('field-groups')->get()];
+    }
+    private static function applicable(array $field,string $object,array $groups): bool {
         $parent=$field['parent']??'';
         if (!is_string($parent) && !is_int($parent)) { return false; }
         $parent=(string)$parent;
-        foreach (acf_get_field_groups(['post_type'=>$object]) as $group) {
+        foreach ($groups as $group) {
             if (($group['key']??'')!==$parent && (string)($group['ID']??'')!==$parent) { continue; }
             // A table field must apply to the entire post type, not a conditional subset.
             foreach ($group['location']??[] as $or) {
@@ -89,10 +128,10 @@ final class NativeTables {
         if (!current_user_can('manage_options')) { return Rest::error('native_tables_forbidden','Table configuration requires administrator access.',403); }
         $type=get_post_type_object($object);
         if (!$type || !$type->show_ui || in_array($object,['attachment','revision','nav_menu_item'],true) || isset(Schema::objects()[$object]) || !Rest::is_list($keys) || !$keys || count($keys)>49 || count(array_unique($keys,SORT_REGULAR))!==count($keys)) { return Rest::error('native_tables_definition','Select an existing post type and 1–49 distinct ACF fields.'); }
-        $names=[];
+        $names=[]; $groups=self::groups($object);
         foreach ($keys as $key) {
             $field=is_string($key)?acf_get_field($key):false;
-            if (!$field || !self::applicable($field,$object) || !self::field_name((string)($field['name']??''))) { return Rest::error('native_tables_field','Choose top-level ACF fields that apply to this entire post type.'); }
+            if (!$field || !self::applicable($field,$object,$groups) || !self::field_name((string)($field['name']??''))) { return Rest::error('native_tables_field','Choose top-level ACF fields that apply to this entire post type.'); }
             if (isset($names[$field['name']])) { return Rest::error('native_tables_field','Table field names must be unique.'); }
             $names[$field['name']]=true;
         }
@@ -146,7 +185,8 @@ final class NativeTables {
     }
     public static function assert_current(string $object) {
         global $wpdb;
-        $cached=self::stored(); $raw=maybe_unserialize($wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name=%s",'acf_vf_native_tables')));
+        $cached=self::stored(); $stored=$wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name=%s",'acf_vf_native_tables'));
+        $raw=is_string($stored) && $stored===Storage::option_text('acf_vf_native_tables')?$cached:maybe_unserialize($stored);
         return is_array($raw) && isset($raw[$object],$cached[$object]) && $raw===$cached && self::definition($object) ? true : Rest::error('schema_conflict','Table configuration changed. Reload and retry.',409);
     }
     /** Retain the native list's author, taxonomy, search and date constraints. */
@@ -167,7 +207,7 @@ final class NativeTables {
         try {
             // Native search already applied its own WordPress content semantics.
             unset($args['search']);
-            return Query::run($object,$args,self::statuses(true));
+            return Query::list_page($object,$args,self::statuses(true));
         } finally { remove_filter('acf_vf/app/query_post_args',$restrict,10); }
     }
     /** Core chooses native list IDs; internal statuses are only eligible in that trusted context. */
@@ -201,6 +241,11 @@ final class NativeTables {
         foreach (Schema::fields($object) as $name=>$field) {
             if ($key===$name || $key==='_'.$name || strpos($key,$name.'_')===0 || strpos($key,'_'.$name.'_')===0) { return true; }
         }
+        return false;
+    }
+    /** Skip reading a post for metadata that no native table selects. */
+    private static function selected_anywhere(string $key): bool {
+        foreach (array_keys(self::stored()) as $object) { if (self::enabled((string)$object) && self::selected((string)$object,$key)) { return true; } }
         return false;
     }
     private static function signature(int $id,array $post,string $scope): string {
@@ -315,8 +360,10 @@ final class NativeTables {
     /** Reconcile durable state before a Records write acquires its exact-ID guard. */
     public static function observe(int $id,?array $before=null,?string $scope=null,bool $creation=false,?array $context=null): void {
         if ($id<1 || isset(self::$observing[$id])) { return; }
-        global $wpdb;
         unset(self::$column_records[$id]);
+        // Without a native table there is no projection to maintain, so ordinary writes stay untouched.
+        if (!self::stored()) { return; }
+        global $wpdb;
         self::$observing[$id]=true; $begun=false; $post=null; $affected=[];
         try {
             // Notification identities are recovery context, not a persisted-state
@@ -330,6 +377,7 @@ final class NativeTables {
             $scope=$scope??($known['scope']??'');
             if (!$scope || !self::definition($scope)) { return; }
             if (!self::enabled($post['post_type']) && !$before && (!$known || ($known['core'][0]??'')===$post['post_type'])) { return; }
+            if ($known && self::unchanged($id,$post,$known,$scope)) { return; }
             $begin=Storage::begin(); if (is_wp_error($begin)) { throw new \RuntimeException('Native observation transaction unavailable.'); } $begun=true;
             $lock=Storage::lock('record:'.$id); if (is_wp_error($lock)) { throw new \RuntimeException('Native observation lock unavailable.'); }
             // Read again under the platform lock. No PHP memo survives rollback.
@@ -378,6 +426,14 @@ final class NativeTables {
         }
         finally { unset(self::$observing[$id]); }
     }
+    /** A matching journal entry with no pending write needs neither a transaction nor locks. */
+    private static function unchanged(int $id,array $post,array $known,string $scope): bool {
+        global $wpdb;
+        if (($known['scope']??'')!==$scope || ($known['revision']??'')!==self::definition($scope)['_revision'] || ($known['core']??null)!==self::core($post)) { return false; }
+        $pending=$wpdb->get_var($wpdb->prepare("SELECT meta_id FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key LIKE %s LIMIT 1",$id,$wpdb->esc_like(self::PENDING).'%'));
+        if ($wpdb->last_error) { throw new \RuntimeException('Native pending state could not be read.'); }
+        return $pending===null && ($known['signature']??'')===self::signature($id,$post,$scope);
+    }
     private static function fence(int $id,array $objects,array $intent): void {
         global $wpdb;
         $begin=Storage::begin(); if (is_wp_error($begin)) { throw new \RuntimeException('Native barrier unavailable.'); } $active=true;
@@ -396,6 +452,7 @@ final class NativeTables {
         } catch (\Throwable $error) { if ($active) { Storage::rollback(); } throw $error; }
     }
     public static function changing_post(int $id,array $data): void {
+        if (!self::stored()) { return; }
         $objects=null;
         try {
             $before=self::raw_post($id); if (!$before) { return; }
@@ -429,6 +486,7 @@ final class NativeTables {
     public static function changing_meta($meta_id,$id,$key,$value=null): void {
         if (!(int)$id) { self::bulk_metadata((string)$key, false); return; }
         $id=(int)$id; $post=null;
+        if (!self::selected_anywhere((string)$key)) { return; }
         try {
             $post=self::raw_post($id);
             if (!$post || !self::enabled($post['post_type']) || !self::selected($post['post_type'],(string)$key)) { return; }
@@ -438,6 +496,7 @@ final class NativeTables {
     }
     public static function changed_meta($meta_id,$id,$key,$value=null): void {
         if (!(int)$id) { self::bulk_metadata((string)$key, true); return; }
+        if (!self::selected_anywhere((string)$key)) { return; }
         global $wpdb;
         $id=(int)$id; $post=null;
         try {
@@ -455,7 +514,7 @@ final class NativeTables {
     public static function cleaned_terms($ids,string $object): void {
         $ids=(array)$ids;
         if (count($ids)>50) { return; } // Public single-record core mutations use one ID.
-        foreach ($ids as $id) { self::observe_hook((int)$id,null,null,false,['post_type'=>$object]); }
+        foreach ($ids as $id) { if ((int)$id===self::$settled) { continue; } self::observe_hook((int)$id,null,null,false,['post_type'=>$object]); }
     }
 
     /** A delete-all notification has no record ID; fence every selected native projection. */
@@ -491,7 +550,13 @@ final class NativeTables {
             if (!$completed) { self::$bulk_meta[$key][] = []; }
         }
     }
-    public static function cleaned_post(int $id,$post): void { self::observe_hook($id,null,null,false,(array)$post); }
+    public static function cleaned_post(int $id,$post): void { if ($id!==self::$settled) { self::observe_hook($id,null,null,false,(array)$post); } }
+    /** Observe persisted state once, then clear caches without observing it again per notification. */
+    public static function refresh(int $id): void {
+        self::observe($id);
+        $previous=self::$settled; self::$settled=$id;
+        try { clean_post_cache($id); } finally { self::$settled=$previous; }
+    }
     public static function transitioning_post(string $new,string $old,$post): void {
         $before=(array)$post; $before['post_status']=$old;
         self::observe_hook((int)$post->ID,$old==='new'?null:$before,null,$old==='new',(array)$post);
@@ -616,11 +681,11 @@ final class NativeTables {
         },30,2);
     }
     private static function eligible_fields(string $object): array {
-        $fields=[];
-        foreach (acf_get_field_groups(['post_type'=>$object]) as $group) {
+        $fields=[]; $groups=self::groups($object);
+        foreach ($groups as $group) {
             foreach (acf_get_fields($group) ?: [] as $field) {
                 $name=$field['name']??''; $key=$field['key']??'';
-                if (!is_string($key) || !is_string($name) || !self::field_name($name) || !self::applicable($field,$object)) { continue; }
+                if (!is_string($key) || !is_string($name) || !self::field_name($name) || !self::applicable($field,$object,$groups)) { continue; }
                 $fields[$key]=$field;
             }
         }

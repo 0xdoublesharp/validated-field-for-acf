@@ -52,9 +52,7 @@ final class ImportExport {
 
     private static function csv_row(array $cells): string {
         return implode(',', array_map(static function ($value) {
-            $value = is_array($value) ? wp_json_encode($value) : (string) $value;
-            if (preg_match('/^[\x00-\x20]*[=+@\-]/', $value) || preg_match('/^[\t\r\n]/', $value)) { $value = "'" . $value; }
-            return '"' . str_replace('"', '""', $value) . '"';
+            return Lists::csv_cell(is_array($value) ? wp_json_encode($value) : $value);
         }, $cells));
     }
 }

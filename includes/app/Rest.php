@@ -98,8 +98,8 @@ final class Rest {
                 if (filter_var($record_id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) { return self::error('invalid_id', 'record_id must be a nonnegative integer.'); }
                 return Admin::form_metadata($object, (int) $record_id);
             case 'save_object':
-                $error = Migrations::definition($data);
-                return $error ?: Schema::save_object($data);
+                // Saving validates the definition after restoring secrets that responses leave out.
+                return Schema::save_object($data);
             case 'listing': case 'query':
                 $error = self::query_args($data);
                 return $error ?: Query::run($object, $data);
@@ -175,7 +175,8 @@ final class Rest {
         $body = (string) $r->get_body();
         if (strlen($body) > 1048576) { return self::error('input_limit', 'Request exceeds 1 MiB.', 413); }
         $query = $r->get_query_params();
-        unset($query['_locale'], $query['_wpnonce']);
+        // WordPress reserves these for routing, authentication and response shaping.
+        foreach (['rest_route', '_locale', '_wpnonce', '_method', '_fields', '_embed', '_envelope', '_jsonp', '_pretty'] as $reserved) { unset($query[$reserved]); }
         if ($r->get_method() === 'GET') {
             foreach (['page', 'per_page'] as $key) {
                 if (isset($query[$key]) && is_string($query[$key]) && preg_match('/^[1-9][0-9]{0,4}$/D', $query[$key])) { $query[$key] = (int) $query[$key]; }

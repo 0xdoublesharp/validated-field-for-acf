@@ -6,6 +6,10 @@ require_once __DIR__ . '/WorkBudget.php';
 /** Permission-filtered queries. Pagination and metrics share the same authorized set. */
 final class Query {
     public const MAX_FILTER_DEPTH = 8;
+    public const MAX_WORK = 10000;
+    /** WordPress list screens let a user show up to 999 rows. */
+    public const MAX_LIST_ROWS = 1000;
+    private const BATCH = 200;
     private const OPERATORS = ['eq','ne','contains','starts_with','in','gt','gte','lt','lte','between','empty','not_empty','relative_date'];
 
     /**
@@ -25,6 +29,11 @@ final class Query {
         return self::execute($object, $args, null, false, 0, true);
     }
 
+    /** One page of a WordPress list screen, which can be larger than a request may ask for. */
+    public static function list_page(string $object, array $args, ?array $native_statuses = null) {
+        return self::execute($object, $args, $native_statuses, false, 0, false, self::MAX_LIST_ROWS);
+    }
+
     /** One scan supplies an entire bounded export or snapshot; this is a trusted service API. */
     public static function collect(string $object, array $args, int $limit) {
         if ($limit < 1 || $limit > 2000) { return new \WP_Error('query_collection_limit', 'Invalid collection limit.', ['status'=>400]); }
@@ -41,7 +50,7 @@ final class Query {
         return self::execute($object, $args, null, true);
     }
 
-    private static function execute(string $object, array $args, ?array $native_statuses, bool $validate_only, int $collection_limit = 0, bool $clamp_page = false) {
+    private static function execute(string $object, array $args, ?array $native_statuses, bool $validate_only, int $collection_limit = 0, bool $clamp_page = false, int $page_limit = 100) {
         // Every attempted query is charged, including validation and empty results.
         if (!WorkBudget::consume()) { return WorkBudget::error(); }
         if (!Schema::object($object)) { return self::error('Object is unavailable.',404); }
@@ -52,7 +61,7 @@ final class Query {
         if (is_wp_error($statuses)) { return $statuses; }
         if (array_diff(array_keys($args),['page','per_page','search','sort','filters','metrics'])) { return self::error('Unknown query option.'); }
         $page=$args['page']??1; $per_page=$args['per_page']??25;
-        if (filter_var($page,FILTER_VALIDATE_INT)===false || $page<1 || filter_var($per_page,FILTER_VALIDATE_INT)===false || $per_page<1 || $per_page>100) { return self::error('Page must be positive; per_page must be between 1 and 100.'); }
+        if (filter_var($page,FILTER_VALIDATE_INT)===false || $page<1 || filter_var($per_page,FILTER_VALIDATE_INT)===false || $per_page<1 || $per_page>$page_limit) { return self::error('Page must be positive; per_page must be between 1 and '.$page_limit.'.'); }
         if (isset($args['search']) && (!is_string($args['search']) || strlen($args['search'])>200)) { return self::error('Search must be text of at most 200 bytes.'); }
         $definitions=Schema::fields($object); $types=self::types($object); $used=[]; $leaves=0; $index_safe=true;
         $filters=self::filters($args['filters']??[],$object,$definitions,$types,$used,$leaves,$index_safe);
@@ -80,23 +89,24 @@ final class Query {
         if (is_wp_error($metrics)) { return $metrics; }
         if ($validate_only) { return true; }
         $items=[]; $keys=[]; $examined=0; $retained=0; $byte_limit=$collection_limit ? self::collection_bytes() : 0;
-        $scan_limit=max(1,min(10000,(int)apply_filters('acf_vf/app/query_scan_limit',10000,$object)));
-        $work=0; $work_limit=max(1,min(10000,(int)apply_filters('acf_vf/app/query_work_limit',10000,$object)));
+        $scan_limit=max(1,min(self::MAX_WORK,(int)apply_filters('acf_vf/app/query_scan_limit',self::MAX_WORK,$object)));
+        $work=0; $work_limit=max(1,min(self::MAX_WORK,(int)apply_filters('acf_vf/app/query_work_limit',self::MAX_WORK,$object)));
         $consume=static function(int $cost=1)use(&$work,$work_limit): bool {
             if ($cost>$work_limit-$work || !WorkBudget::consume($cost)) { return false; }
             $work+=$cost; return true;
         };
         // Index accepts flat conjunctions only. Transformed/date predicates must scan.
         $candidates=$index_safe && class_exists(Index::class) && apply_filters('acf_vf/app/use_index',true,$object,$args)
-            ? Index::candidates($object,$filters['conditions'],$types,$scan_limit,array_keys($used),$statuses,$consume) : null;
+            ? Index::candidates($object,$filters['conditions'],$types,$statuses,$consume) : null;
         if (is_wp_error($candidates)) { return $candidates; }
         for ($batch=1;;$batch++) {
-            $query_args=['post_type'=>$object,'post_status'=>$statuses,'posts_per_page'=>200,'paged'=>$batch,'fields'=>'ids','orderby'=>'ID','order'=>'ASC','no_found_rows'=>true,'suppress_filters'=>false];
-            if (is_array($candidates)) { $query_args['post__in']=$candidates?:[0]; }
+            $query_args=['post_type'=>$object,'post_status'=>$statuses,'posts_per_page'=>self::BATCH,'paged'=>$batch,'fields'=>'ids','orderby'=>'ID','order'=>'ASC','no_found_rows'=>true,'suppress_filters'=>false];
+            if (is_array($candidates)) { $query_args['post__in']=array_slice($candidates,($batch-1)*self::BATCH,self::BATCH)?:[0]; $query_args['paged']=1; }
             $query_args=apply_filters('acf_vf/app/query_post_args',$query_args,$object);
             if (!$consume()) { return self::work_capacity(); }
             $query=new \WP_Query($query_args);
             if (function_exists('_prime_post_caches')) { _prime_post_caches($query->posts, false, true); }
+            Records::forget_values($query->posts);
             foreach ($query->posts as $id) {
                 if (!$consume()) { return self::work_capacity(); }
                 $record=Records::read_for_query((int)$id,$object);
@@ -131,7 +141,9 @@ final class Query {
                 if ($byte_limit && ($retained+=strlen((string)wp_json_encode($record)))>$byte_limit) { return new \WP_Error('query_collection_bytes', 'The selected records exceed the supported collection size. Narrow the query or columns.', ['status'=>413]); }
                 if ($collection_limit && count($items)>$collection_limit) { return new \WP_Error('query_collection_capacity', 'Narrow the query to the supported collection limit.', ['status'=>413]); }
             }
-            if (count($query->posts)<200) { break; }
+            // Evaluated rows are retained in $items, so ACF's copies would only accumulate.
+            Records::forget_values($query->posts);
+            if (is_array($candidates)?$batch*self::BATCH>=count($candidates):count($query->posts)<self::BATCH) { break; }
         }
         usort($items,static function($left,$right)use($sort,$keys){
             foreach ($sort as $i=>$column) {

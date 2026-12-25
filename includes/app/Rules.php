@@ -156,6 +156,21 @@ class Rules {
         return self::equal($left,$right) || (self::empty_value($left) && self::empty_value($right));
     }
 
+    /** Whether storing a proposed value would leave a field as it is, allowing for WordPress keeping scalars as text. */
+    public static function stored_equal($value, $stored, array $field): bool {
+        if (is_array($value) || is_array($stored)) {
+            if (!is_array($value) || !is_array($stored)) { return self::empty_value($value) && self::empty_value($stored); }
+            if (count($value)!==count($stored)) { return false; }
+            foreach ($value as $key=>$item) { if (!array_key_exists($key,$stored) || !self::stored_equal($item,$stored[$key],array())) { return false; } }
+            return true;
+        }
+        $native=isset($field['sub_field']) && is_array($field['sub_field']) ? $field['sub_field'] : $field;
+        if (($native['type'] ?? '')==='true_false') { return !empty($value)===!empty($stored); }
+        if (!is_scalar($value ?? '') || !is_scalar($stored ?? '')) { return $value===$stored; }
+        $numeric=in_array($native['type'] ?? '',array('number','range'),true) || !empty($field['formula']) || !empty($field['rollup']);
+        return (string)$value===(string)$stored || ($numeric && is_numeric($value) && is_numeric($stored) && self::unchanged($value,$stored));
+    }
+
     /** Normalize decimal digits and scale without rounding stored numeric strings. */
     private static function storage_number($value): ?array {
         if (is_float($value)) {
@@ -247,6 +262,7 @@ class Rules {
         if (in_array($field['readonly'] ?? false,array(true,1,'1','true'),true) && empty($field['formula']) && empty($field['rollup']) && !$unchanged) {
             $errors[]=array('field'=>$name,'code'=>'readonly','message'=>'This field is read only.');
         }
+        $missing=self::empty_value($value) || BusinessFields::blank($value,$field);
         foreach (array('required_when','readonly_when') as $setting) {
             if (empty($field[$setting])) { continue; }
             if (!is_array($field[$setting]) || !self::valid($field[$setting])) {
@@ -255,13 +271,13 @@ class Rules {
             $accessible=self::condition_accessible($field[$setting],$values,$object,$id);
             if ($setting==='readonly_when' && $before) { $accessible=$accessible && self::condition_accessible($field[$setting],$before,$object,$id); }
             if (!$accessible) {
-                if (($setting==='required_when' && self::empty_value($value)) || ($setting==='readonly_when' && !$unchanged)) { $errors[]=self::unavailable_error(); }
+                if (($setting==='required_when' && $missing) || ($setting==='readonly_when' && !$unchanged)) { $errors[]=self::unavailable_error(); }
                 continue;
             }
             $matches = self::matches($field[$setting], $values, $object, $id);
             if ($setting === 'readonly_when' && $before) { $matches = $matches || self::matches($field[$setting],$before,$object,$id); }
             if (!$matches) { continue; }
-            if ($setting === 'required_when' && self::empty_value($value)) { $errors[]=array('field'=>$name,'code'=>$setting,'message'=>'This field is required by a condition.'); }
+            if ($setting === 'required_when' && $missing) { $errors[]=array('field'=>$name,'code'=>$setting,'message'=>'This field is required by a condition.'); }
             if ($setting === 'readonly_when' && !$unchanged) { $errors[]=array('field'=>$name,'code'=>$setting,'message'=>'This field is read only under the current conditions.'); }
         }
         $rules=$field['vf_rules'] ?? array();

@@ -5,6 +5,8 @@ defined('ABSPATH') || exit;
 /** Configured objects retain their native WordPress/ACF representation. */
 final class Schema {
     private static $registered = [];
+    /** @var array{0:string,1:array}|null Stored option text and the definitions decoded from it. */
+    private static ?array $decoded = null;
 
     public static function early_boot(): void {
         add_filter('register_post_type_args', [self::class, 'private_registration'], PHP_INT_MAX, 2);
@@ -31,11 +33,16 @@ final class Schema {
     }
 
     public static function objects(): array {
+        // Every permission and field lookup arrives here, so decode each stored text only once.
+        $text = Storage::option_text('acf_vf_objects');
+        if ($text !== null && self::$decoded && self::$decoded[0] === $text) { return self::$decoded[1]; }
         self::upgrade_revisions();
+        $text = Storage::option_text('acf_vf_objects');
         $objects = get_option('acf_vf_objects', []);
         if (!is_array($objects)) { return []; }
         foreach ($objects as &$definition) { if (is_array($definition) && !isset($definition['_revision'])) { $definition['_revision'] = self::revision($definition); } }
         unset($definition);
+        self::$decoded = $text === null ? null : [$text, $objects];
         return $objects;
     }
 
@@ -62,6 +69,7 @@ final class Schema {
      */
     public static function save_object(array $definition, bool $dry_run = false) {
         if (!current_user_can('manage_options')) { return self::error('forbidden', 'Configuration requires manage_options.', 403); }
+        if (is_array($definition['fields'] ?? null)) { $definition['fields'] = self::ordered_fields($definition['fields']); }
         $previous = self::object(is_string($definition['slug'] ?? null) ? $definition['slug'] : '');
         if ($previous && is_string($definition['_revision'] ?? null) && hash_equals($previous['_revision'], $definition['_revision'])) {
             $definition = self::restore_editor_secrets($definition, $previous);
@@ -245,14 +253,15 @@ final class Schema {
         return $field;
     }
 
-    /** Every configuration writer uses this full-map compare-and-swap. */
     /** All dependencies share one configuration snapshot, including cross-object permissions. */
     public static function assert_current(string $object) {
         if (!self::managed_object($object) && NativeTables::enabled($object)) { return NativeTables::assert_current($object); }
         global $wpdb;
         $cached = self::objects();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read and write the schema option atomically while holding the configuration lock.
-        $raw = maybe_unserialize($wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", 'acf_vf_objects')));
+        $stored = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", 'acf_vf_objects'));
+        if (is_string($stored) && isset($cached[$object]) && $stored === Storage::option_text('acf_vf_objects')) { return true; }
+        $raw = maybe_unserialize($stored);
         if (!is_array($raw) || !isset($cached[$object], $raw[$object])) { return self::error('schema_conflict', 'Configuration changed. Reload and retry.', 409); }
         foreach ($raw as &$definition) { if (is_array($definition) && !isset($definition['_revision'])) { $definition['_revision'] = self::revision($definition); } }
         unset($definition);
@@ -260,6 +269,7 @@ final class Schema {
         return true;
     }
 
+    /** Every configuration writer uses this full-map compare-and-swap. */
     public static function write_objects(array $proposed, array $expected) {
         if (!current_user_can('manage_options')) { return self::error('forbidden', 'Configuration requires manage_options.', 403); }
         $begin = Storage::begin();
@@ -274,6 +284,39 @@ final class Schema {
             wp_cache_delete('acf_vf_objects', 'options'); wp_cache_delete('alloptions', 'options'); wp_cache_delete('notoptions', 'options');
             return self::error('schema_storage', 'Configuration could not be saved.', 503);
         }
+    }
+
+    /** JavaScript moves numeric object keys to the front, so editors receive and return the choice order separately. */
+    public static function with_choice_order(array $field): array {
+        $choices = $field['choices'] ?? null;
+        if (is_array($choices) && $choices && !Rest::is_list($choices) && array_filter(array_keys($choices), 'is_int')) { $field['choice_order'] = array_map('strval', array_keys($choices)); }
+        return self::map_nested_fields($field, [self::class, 'with_choice_order']);
+    }
+
+    private static function ordered_fields(array $fields): array {
+        return array_map(static function ($field) { return is_array($field) ? self::ordered_field($field) : $field; }, $fields);
+    }
+
+    private static function ordered_field(array $field): array {
+        $order = $field['choice_order'] ?? null;
+        if (is_array($order)) {
+            if (is_array($field['choices'] ?? null)) {
+                $positions = array_flip(array_filter($order, static function ($key) { return is_string($key) || is_int($key); }));
+                $field['choices'] = array_replace(array_intersect_key($positions, $field['choices']), $field['choices']);
+            }
+            unset($field['choice_order']);
+        }
+        return self::map_nested_fields($field, [self::class, 'ordered_field']);
+    }
+
+    private static function map_nested_fields(array $field, callable $change): array {
+        $list = static function (array $fields) use ($change): array { return array_map(static function ($child) use ($change) { return is_array($child) ? $change($child) : $child; }, $fields); };
+        if (is_array($field['sub_field'] ?? null)) { $field['sub_field'] = $change($field['sub_field']); }
+        if (is_array($field['sub_fields'] ?? null)) { $field['sub_fields'] = $list($field['sub_fields']); }
+        if (is_array($field['layouts'] ?? null)) {
+            foreach ($field['layouts'] as $name => $layout) { if (is_array($layout['sub_fields'] ?? null)) { $field['layouts'][$name]['sub_fields'] = $list($layout['sub_fields']); } }
+        }
+        return $field;
     }
 
     /** Restore omitted credentials only for the same revision and unchanged delivery target. */

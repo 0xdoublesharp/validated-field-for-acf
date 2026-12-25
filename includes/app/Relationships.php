@@ -66,23 +66,37 @@ final class Relationships {
             foreach (Schema::fields($object) as $name => $field) {
                 $rel = $field['relationship'] ?? [];
                 if (($rel['object'] ?? '') !== $target_object) { continue; }
-                $page = 1;
+                $last = 0;
                 do {
                     // Each page retrieval is charged, so empty scans across many fields still count.
                     if (!WorkBudget::consume()) { return WorkBudget::error(); }
-                    $ids = get_posts(['post_type' => $object, 'post_status' => 'any', 'fields' => 'ids', 'posts_per_page' => 100, 'paged' => $page++, 'orderby' => 'ID', 'order' => 'ASC', 'suppress_filters' => true]);
-                    foreach ($ids as $id) {
+                    $rows = self::stored_references($target, $object, $name, $last);
+                    if (is_wp_error($rows)) { return $rows; }
+                    foreach ($rows as $row) {
                         if (!WorkBudget::consume()) { return WorkBudget::error(); }
-                        $value = get_post_meta($id, $name, true);
+                        $last = (int) $row['meta_id']; $value = maybe_unserialize($row['meta_value']);
                         $targets = self::ids($value);
                         if (!is_wp_error($targets) && in_array($target, $targets, true)) {
-                            $references[] = ['id' => (int) $id, 'object' => $object, 'field' => $name, 'value' => $value, 'config' => $rel, 'targets' => $targets];
+                            $references[] = ['id' => (int) $row['post_id'], 'object' => $object, 'field' => $name, 'value' => $value, 'config' => $rel, 'targets' => $targets];
                         }
                     }
-                } while (count($ids) === 100);
+                } while (count($rows) === 100);
             }
         }
         return $references;
+    }
+
+    /** Let the database find values that may name the target; callers confirm each one. */
+    private static function stored_references(int $target, string $object, string $name, int $after) {
+        global $wpdb;
+        $hidden = array_values(get_post_stati(['exclude_from_search' => true])) ?: [''];
+        $placeholders = implode(',', array_fill(0, count($hidden), '%s'));
+        // A list is serialized, so a member appears as i:12; or "12". An array index can match too.
+        $sql = "SELECT m.meta_id,m.post_id,m.meta_value FROM {$wpdb->postmeta} m JOIN {$wpdb->posts} p ON p.ID=m.post_id WHERE m.meta_key=%s AND m.meta_id>%d AND p.post_type=%s AND p.post_status NOT IN ($placeholders) AND (m.meta_value=%s OR m.meta_value LIKE %s OR m.meta_value LIKE %s) ORDER BY m.meta_id LIMIT 100";
+        $args = array_merge([$name, $after, $object], $hidden, [(string) $target, '%' . $wpdb->esc_like('i:' . $target . ';') . '%', '%' . $wpdb->esc_like('"' . $target . '"') . '%']);
+        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Only generated %s placeholders vary, every value is prepared, and a deletion needs live references.
+        $rows = $wpdb->get_results($wpdb->prepare($sql, $args), ARRAY_A);
+        return $wpdb->last_error || !is_array($rows) ? new \WP_Error('relationship_storage', 'Related records could not be checked.', ['status' => 503]) : $rows;
     }
 
     public static function can_delete($allowed, array $record, array $context) {

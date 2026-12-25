@@ -53,13 +53,13 @@ final class Retention {
         $count = (int) $site['n']; $bytes = (int) $site['b']; $owned_rows = (int) $owned['n']; $owned_bytes = (int) $owned['b'];
         $fits = static function () use (&$count, &$bytes, &$owned_rows, &$owned_bytes, $payload_bytes) { return $owned_rows < 1000 && $owned_bytes + $payload_bytes <= 16777216 && $count < 10000 && $bytes + $payload_bytes <= 134217728; };
         if ($fits()) { return true; }
-        // Reclaim only this actor's oldest successful work when its retained quota is full.
+        // Reclaim only this actor's oldest finished work when its retained quota is full, successful jobs first.
         // phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Only a fixed site table name is interpolated; any data values are prepared.
-        $completed = $wpdb->get_results($wpdb->prepare("SELECT id,payload_bytes FROM $table WHERE actor_id=%d AND status='completed' ORDER BY id LIMIT 1000", $actor), ARRAY_A);
+        $finished = $wpdb->get_results($wpdb->prepare("SELECT id,status,payload_bytes FROM $table WHERE actor_id=%d AND status IN ('completed','failed') ORDER BY status,id LIMIT 1000", $actor), ARRAY_A);
         if ($wpdb->last_error) { return self::error(); }
-        if (!WorkBudget::consume(count($completed))) { return WorkBudget::error(); }
-        foreach ($completed as $row) {
-            if ($wpdb->delete($table, ['id'=>$row['id'],'status'=>'completed']) === false) { return self::error(); }
+        if (!WorkBudget::consume(count($finished))) { return WorkBudget::error(); }
+        foreach ($finished as $row) {
+            if ($wpdb->delete($table, ['id'=>$row['id'],'status'=>$row['status']]) === false) { return self::error(); }
             --$owned_rows; --$count; $owned_bytes -= (int)$row['payload_bytes']; $bytes -= (int)$row['payload_bytes'];
             if ($fits()) { return true; }
         }

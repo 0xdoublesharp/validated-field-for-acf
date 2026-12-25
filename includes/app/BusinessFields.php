@@ -62,6 +62,7 @@ class BusinessFields {
                 }
             }
         }
+        if (self::blank($value,$field)) { return true; }
         switch ($preset) {
             case 'phone': return is_string($value) && preg_match('/^\+[1-9][0-9]{6,14}$/D',$value) ? true : 'Use an international phone number with + and 7 to 15 digits.';
             case 'money':
@@ -78,7 +79,7 @@ class BusinessFields {
                 return is_array($allowed) && in_array($value,$allowed,true) ? true : 'This country or currency is not allowed.';
             case 'address':
                 if (!is_array($value) || array_diff(array_keys($value),array('line1','line2','city','region','postal_code','country'))) { return 'Use the structured address fields.'; }
-                foreach ($value as $part=>$text) { if (!is_string($text) || strlen($text)>500) { return 'Address parts must be text of at most 500 bytes.'; } }
+                foreach ($value as $text) { if ($text!==null && (!is_string($text) || strlen($text)>500)) { return 'Address parts must be text of at most 500 bytes.'; } }
                 if (isset($rules['required_parts']) && !is_array($rules['required_parts'])) { return 'Required address parts must be an array of part names.'; }
                 foreach ((array)($rules['required_parts'] ?? array('line1','city','country')) as $required) { if (!is_string($required) || !in_array($required,array('line1','line2','city','region','postal_code','country'),true)) { return 'The required address part is unknown.'; } if (!isset($value[$required]) || trim($value[$required])==='') { return 'Complete the required address parts.'; } }
                 if (!empty($value['country']) && !in_array($value['country'],self::countries(),true)) { return 'The address country code is invalid.'; }
@@ -102,6 +103,13 @@ class BusinessFields {
                 return true;
         }
         return 'The business-field configuration is invalid.';
+    }
+
+    /** Forms submit an untouched structured field as empty parts instead of omitting it. */
+    public static function blank($value, array $field): bool {
+        if (!is_array($value) || !in_array($field['business']['preset'] ?? '',array('address','date_range'),true)) { return false; }
+        foreach ($value as $part) { if (!Rules::empty_value($part)) { return false; } }
+        return true;
     }
 
     private static function date($value) {

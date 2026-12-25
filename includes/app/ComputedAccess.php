@@ -21,7 +21,7 @@ final class ComputedAccess {
      * Each distinct dependency is expanded once and charged to the request allowance, so shared
      * subgraphs cannot multiply work. A chain longer than 40 fields or a cycle has no fingerprint.
      */
-    private static function fingerprint(string $object, string $name): ?string {
+    public static function fingerprint(string $object, string $name): ?string {
         $memo = [];
         $node = self::node($object, $name, [], $memo);
         return $node === null || $node[1] > 40 ? null : $node[0];

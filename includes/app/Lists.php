@@ -79,7 +79,28 @@ final class Lists {
         $columns = array_values(array_filter($columns, static function ($column) use ($object) {
             return is_array($column) && isset($column['field']) && is_string($column['field']) && (self::builtin($column['field']) || Permissions::can('read', $object, 0, $column['field']));
         }));
-        return self::normalize_columns($object, $columns);
+        return self::normalize_columns($object, self::current_columns($object, $columns));
+    }
+
+    /** Stored columns can name a formatter that a later field type no longer offers. */
+    public static function current_columns(string $object, array $columns): array {
+        $fields = Schema::fields($object);
+        foreach ($columns as &$column) {
+            if (!is_array($column) || !is_string($column['field'] ?? null) || !isset($column['formatter'])) { continue; }
+            if (!in_array($column['formatter'], self::formatters(self::native_field($fields[$column['field']] ?? [])), true)) { unset($column['formatter']); }
+        }
+        return $columns;
+    }
+
+    /** @return string[] Formatters a field type supports. */
+    private static function formatters(array $native): array {
+        if (self::relationship($native)) { return ['auto','relationship']; }
+        $type = $native['type'] ?? 'text';
+        if (in_array($type, ['number','range'], true)) { return ['auto','text','number']; }
+        if ($type === 'true_false') { return ['auto','text','boolean']; }
+        if (in_array($type, ['date_picker','date_time_picker','time_picker'], true)) { return ['auto','text','date']; }
+        if (in_array($type, ['select','radio','checkbox','button_group'], true)) { return ['auto','text','choices']; }
+        return ['auto','text'];
     }
 
     public static function configure(string $object, array $columns) {
@@ -114,13 +135,7 @@ final class Lists {
             $formatter = $column['formatter'] ?? 'auto';
             if (!is_string($label) || trim($label) === '' || strlen($label) > 200 || !is_string($width) || !is_string($formatter)) { return self::error('lists_columns', 'Invalid label, width or formatter.'); }
             if ($width !== '' && !preg_match('/^(?:[4-9][0-9]|[1-9][0-9]{2}|1[01][0-9]{2}|1200)px$|^(?:[5-9]|[1-9][0-9]|100)%$/D', $width)) { return self::error('lists_width', 'Width must be 40–1200px or 5–100%.'); }
-            $allowed = ['auto', 'text'];
-            if (in_array($type, ['number','range'], true)) { $allowed[] = 'number'; }
-            if ($type === 'true_false') { $allowed[] = 'boolean'; }
-            if (in_array($type, ['date_picker','date_time_picker','time_picker'], true)) { $allowed[] = 'date'; }
-            if (in_array($type, ['select','radio','checkbox','button_group'], true)) { $allowed[] = 'choices'; }
-            if (self::relationship($native)) { $allowed = ['auto','relationship']; }
-            if (!in_array($formatter, $allowed, true)) { return self::error('lists_formatter', 'Formatter is unavailable for this field type.'); }
+            if (!in_array($formatter, self::formatters($native), true)) { return self::error('lists_formatter', 'Formatter is unavailable for this field type.'); }
             $scalar = self::scalar_field($definition);
             $result[] = ['field'=>$name, 'label'=>sanitize_text_field($label), 'width'=>$width, 'formatter'=>$formatter, 'type'=>$type,
                 'sortable'=>self::builtin($name) || (empty($native['multiple']) && !self::relationship($native) && in_array($type, ['text','textarea','number','range','email','url','password','true_false','select','radio','button_group','date_picker','date_time_picker','time_picker','color_picker'], true)),
@@ -157,12 +172,15 @@ final class Lists {
         return ['filename'=>sanitize_file_name($object . '-export.csv'), 'mime_type'=>'text/csv; charset=UTF-8', 'content'=>$content, 'total'=>$total, 'columns'=>$columns];
     }
 
-    private static function csv_row(array $cells): string {
-        return implode(',', array_map(static function ($cell) {
-            $cell = str_replace("\0", '', (string)$cell);
-            if (preg_match('/^[\x00-\x20\x7f\x{00a0}]*[=+\-@]/u', $cell) || preg_match('/^[\t\r\n]/', $cell)) { $cell = "'" . $cell; }
-            return '"' . str_replace('"', '""', $cell) . '"';
-        }, $cells)) . "\r\n";
+    private static function csv_row(array $cells): string { return implode(',', array_map([self::class, 'csv_cell'], $cells)) . "\r\n"; }
+
+    /** Quote one cell. Text a spreadsheet would run as a formula gets a leading apostrophe; negative numbers stay numbers. */
+    public static function csv_cell($cell): string {
+        $cell = str_replace("\0", '', (string)$cell);
+        $formula = preg_match('/^[\x00-\x20\x7f\x{00a0}]*[=+\-@]/u', $cell);
+        // An invalid UTF-8 cell makes the pattern fail, so it is treated as unsafe.
+        if (($formula !== 0 && !preg_match('/^-\d[\d.,]*$/D', $cell)) || preg_match('/^[\t\r\n]/', $cell)) { $cell = "'" . $cell; }
+        return '"' . str_replace('"', '""', $cell) . '"';
     }
 
     /** Caller-provided records cannot bypass current record and field authorization. */
@@ -193,7 +211,9 @@ final class Lists {
         } elseif ($formatter === 'boolean') { $text = $value ? __('Yes', 'validated-field-for-acf') : __('No', 'validated-field-for-acf'); }
         elseif ($formatter === 'number' && $value !== '' && $value !== null && is_numeric($value) && is_finite((float)$value)) {
             $fraction = strpos((string)$value, '.') === false ? '' : rtrim(substr(strrchr((string)$value, '.'), 1), '0');
-            $text = number_format_i18n((float)$value, min(10, strlen($fraction)));
+            // A float holds 15 significant digits exactly, so longer numbers are shown as stored.
+            $exact = strlen(ltrim(preg_replace('/\D/', '', (string)$value), '0')) <= 15 && strlen($fraction) <= 10;
+            $text = $exact ? number_format_i18n((float)$value, strlen($fraction)) : (string)$value;
         } elseif ($formatter === 'date' && is_string($value) && $value !== '') {
             $format = $type === 'date_picker' ? 'Ymd' : ($type === 'time_picker' ? 'H:i:s' : 'Y-m-d H:i:s');
             $date = \DateTimeImmutable::createFromFormat('!' . $format, $value, wp_timezone());
@@ -259,7 +279,7 @@ final class Lists {
         if ($id !== '') {
             $view = apply_filters('acf_vf/app/view', new \WP_Error('vf_provider_missing','Saved views require Pro.',['status'=>409]), $id);
             if (is_wp_error($view) || $view['object'] !== $object) { return self::error('lists_view', 'Saved view is unavailable.'); }
-            if ($view['columns']) { return self::normalize_columns($object, $view['columns']); }
+            if ($view['columns']) { return self::normalize_columns($object, self::current_columns($object, $view['columns'])); }
         }
         return self::columns($object);
     }
@@ -273,7 +293,9 @@ final class Lists {
         self::$querying = true;
         try {
             $object = $query->get('post_type');
-            $args = ['page'=>max(1, (int)$query->get('paged')), 'per_page'=>min(100,max(1,(int)$query->get('posts_per_page')))];
+            // Hierarchical lists ask for every row and page the tree themselves.
+            $per_page = (int)$query->get('posts_per_page'); $all = $per_page < 0;
+            $args = ['page'=>$all ? 1 : max(1, (int)$query->get('paged')), 'per_page'=>$all ? Query::MAX_LIST_ROWS : min(Query::MAX_LIST_ROWS, max(1, $per_page))];
             $view_id = self::request('vf_view');
             if ($view_id !== '') {
                 $view = apply_filters('acf_vf/app/view', new \WP_Error('vf_provider_missing','Saved views require Pro.',['status'=>409]), $view_id);
@@ -290,10 +312,10 @@ final class Lists {
             }
             $status = $query->get('post_status');
             if (is_string($status) && $status !== '' && $status !== 'all' && $status !== 'any') { $args['filters'] = self::and_filter($args['filters'] ?? [], ['field'=>'status','operator'=>'eq','value'=>$status]); }
-            $result = !empty(Schema::object($object)['native_table']) ? NativeTables::query($object, $args, $query) : Query::run($object, $args);
+            $result = !empty(Schema::object($object)['native_table']) ? NativeTables::query($object, $args, $query) : Query::list_page($object, $args);
             if (is_wp_error($result)) { self::$notice = __('The list query is invalid or unavailable.', 'validated-field-for-acf'); $query->found_posts = 0; $query->max_num_pages = 0; return []; }
             $query->found_posts = $result['total']; $query->max_num_pages = $result['total_pages'];
-            $query->set('posts_per_page', $args['per_page']);
+            if (!$all) { $query->set('posts_per_page', $args['per_page']); }
             $query->set('no_found_rows', true);
             return array_values(array_filter(array_map(static function ($record) { return get_post($record['id']); }, $result['items'])));
         } finally { self::$querying = false; }

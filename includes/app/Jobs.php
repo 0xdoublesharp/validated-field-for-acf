@@ -54,7 +54,15 @@ final class Jobs {
         if (!wp_next_scheduled('acf_vf_app_jobs')) { wp_schedule_single_event(time() + 60, 'acf_vf_app_jobs'); }
     }
 
-    public static function tick(): void { Retention::cleanup(); self::run(10); self::schedule(); }
+    /** Drain due work while this request's allowance lasts, so a job's next batch need not wait for another event. */
+    public static function tick(): void {
+        Retention::cleanup();
+        for ($round = 0; $round < 50; $round++) {
+            $results = self::process(10, $round === 0);
+            if (!$results || in_array('deferred', $results, true) || !WorkBudget::consume(0)) { break; }
+        }
+        self::schedule();
+    }
 
     /** Preserve unavailable work for explicit administrator review, without creating storage. */
     public static function park_unavailable(?array $kinds = null): void {
@@ -156,7 +164,9 @@ final class Jobs {
      *
      * @return array<int,string> Claimed job IDs mapped to their resulting queue status.
      */
-    public static function run(int $limit = 10): array {
+    public static function run(int $limit = 10): array { return self::process($limit, true); }
+
+    private static function process(int $limit, bool $fresh): array {
         global $wpdb;
         if (!wp_doing_cron() && !(defined('WP_CLI') && WP_CLI) && !current_user_can('manage_options')) { return []; }
         if (!Schema::objects() && get_option('acf_vf_app_storage_version', false) === false) { return []; }
@@ -211,9 +221,9 @@ final class Jobs {
                 $status = 'completed';
             } catch (\Throwable $error_object) {
                 if ($transaction) { Storage::rollback(); }
-                if (WorkBudget::exhausted() && $results) {
+                if (WorkBudget::exhausted() && ($results || !$fresh)) {
                     // Earlier jobs spent the shared allowance; this job is not at fault, so undo its claim.
-                    // The first job in a batch had the whole allowance and keeps its attempt.
+                    // The first job in a request had the whole allowance and keeps its attempt.
                     // phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Only a fixed site table name is interpolated; any data values are prepared.
                     $wpdb->query($wpdb->prepare("UPDATE $table SET status=%s,locked_at=NULL,attempts=attempts-1 WHERE id=%d AND status='running' AND locked_at=%s AND attempts=%d", (int) $job['attempts'] > 1 ? 'retry' : 'queued', $id, $now, $job['attempts']));
                     wp_set_current_user($previous_user);

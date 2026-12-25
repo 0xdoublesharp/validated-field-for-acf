@@ -152,6 +152,16 @@ final class Storage {
         return (string) ($wpdb->dbname ?? (defined('DB_NAME') ? DB_NAME : '')) . '|' . $wpdb->prefix;
     }
 
+    /**
+     * Raw text WordPress has cached for an option, so callers can reuse a decoded copy while that text
+     * is unchanged. Null means get_option() must decide: cold cache, installation or an active filter.
+     */
+    public static function option_text(string $name): ?string {
+        if (wp_installing() || has_filter('pre_option') || has_filter('pre_option_' . $name) || has_filter('option_' . $name)) { return null; }
+        $text = wp_load_alloptions()[$name] ?? wp_cache_get($name, 'options');
+        return is_string($text) ? $text : null;
+    }
+
     public static function touch(int $id): void { self::$touched[$id] = true; }
 
     public static function lock(string $name) {

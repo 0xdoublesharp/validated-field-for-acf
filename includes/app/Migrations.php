@@ -78,7 +78,7 @@ final class Migrations {
         if ($type === 'set_field' && (!is_string($action['field'] ?? null) || !array_key_exists('value', $action))) { return Rest::error('configuration_action', 'Set-field requires a field and value.'); }
         if ($type === 'create_record' && (!is_string($action['object'] ?? null) || !is_array($action['payload'] ?? null) || Rest::record_payload($action['payload']))) { return Rest::error('configuration_action', 'Create-record requires a typed record payload.'); }
         if ($type === 'email' && (!is_string($action['to'] ?? null) || !is_email($action['to']) || !is_string($action['subject'] ?? '') || preg_match('/[\r\n]/', $action['subject'] ?? '') || !is_string($action['message'] ?? ''))) { return Rest::error('configuration_action', 'Invalid email action.'); }
-        if ($type === 'webhook' && (!is_string($action['url'] ?? null) || is_wp_error(HttpEndpoint::validate_endpoint($action['url'])) || !is_string($action['secret'] ?? null) || strlen($action['secret']) < 16)) { return Rest::error('configuration_action', 'Webhook requires a safe public HTTPS URL and signing secret.'); }
+        if ($type === 'webhook' && (!is_string($action['url'] ?? null) || is_wp_error(HttpEndpoint::validate_url($action['url'])) || !is_string($action['secret'] ?? null) || strlen($action['secret']) < 16)) { return Rest::error('configuration_action', 'Webhook requires a safe public HTTPS URL and signing secret.'); }
         if ($type === 'schedule') {
             if (!is_int($action['delay'] ?? 60) || ($action['delay'] ?? 60) < 0 || ($action['delay'] ?? 60) > YEAR_IN_SECONDS) { return Rest::error('configuration_action', 'Invalid schedule delay.'); }
             return self::action($action['action'] ?? null, $depth + 1);

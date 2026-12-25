@@ -29,7 +29,12 @@ final class NativeGuard {
             add_filter('acf/fields/' . $type . '/query', [__CLASS__, 'native_query'], PHP_INT_MAX, 3);
         }
         add_action('pre_get_posts', static function ($query) {
-            if ((defined('XMLRPC_REQUEST') && XMLRPC_REQUEST) || !did_action('acf/init')) { $query->query_vars = self::native_query($query->query_vars); }
+            if (!(defined('XMLRPC_REQUEST') && XMLRPC_REQUEST) && did_action('acf/init')) { return; }
+            // WordPress resolves an omitted type itself, such as "page" for a page URL, and managed types
+            // are registered outside those defaults. An unmanaged type keeps the value its caller supplied.
+            $type = $query->query_vars['post_type'] ?? '';
+            if (!$type || (is_string($type) && $type !== 'any' && !Schema::managed_object($type))) { return; }
+            $query->query_vars = self::native_query($query->query_vars);
         }, PHP_INT_MAX);
         add_filter('wp_count_posts', static function ($counts, $type) {
             if (!did_action('acf/init') && Schema::managed_object((string) $type)) {
@@ -100,7 +105,7 @@ final class NativeGuard {
     /** Native selectors have no shared field/scope policy. Use VF Query for managed data. */
     public static function native_query(array $args, $field = null, $post_id = null): array {
         $types = $args['post_type'] ?? 'post';
-        if ($types === 'any' || !$types) { $types = get_post_types(); }
+        if ($types === 'any' || !$types) { $types = get_post_types(['exclude_from_search' => false]); }
         $types = array_values(array_diff((array) $types, array_keys(Schema::objects())));
         if (!$types) { $args['post__in'] = [0]; $args['post_type'] = 'post'; }
         else { $args['post_type'] = $types; }
