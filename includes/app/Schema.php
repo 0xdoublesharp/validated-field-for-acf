@@ -34,7 +34,7 @@ final class Schema {
 
     public static function objects(): array {
         // Every permission and field lookup arrives here, so decode each stored text only once.
-        $text = Storage::option_text('acf_vf_objects');
+        $text = get_option('acf_vf_revision_scheme') === '2' ? Storage::option_text('acf_vf_objects') : null;
         if ($text !== null && self::$decoded && self::$decoded[0] === $text) { return self::$decoded[1]; }
         self::upgrade_revisions();
         $text = Storage::option_text('acf_vf_objects');
